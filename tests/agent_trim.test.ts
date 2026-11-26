@@ -80,4 +80,57 @@ describe('trimAgentHistory', () => {
     expect(out[0]).toBe(sys);
     expect(isValidSequence(out)).toBe(true);
   });
+
+  /** 一条 assistant 同时发起多个 tool_call（并行工具调用） */
+  function assistantCalls(ids: string[]): ChatMessage {
+    return {
+      role: 'assistant',
+      content: '',
+      tool_calls: ids.map((id) => ({ id, type: 'function', function: { name: 'read_file', arguments: '{}' } })),
+    };
+  }
+
+  it('多 tool_call 组被从中间切断时，不产生悬空的 tool_call（回归：端点会 400）', () => {
+    // 构造：assistant[X,Y] → tool(X, 大) → tool(Y, 小) → assistant[Z] → tool(Z, 小)
+    // 预算只够留下尾部 tool(Z)/assistant[Z]/tool(Y)，放不下 tool(X) 与 assistant[X,Y]。
+    // 旧实现会补回 assistant[X,Y] 却没有 tool(X)，整个请求被端点拒绝。
+    const msgs: ChatMessage[] = [
+      sys,
+      user('go'),
+      assistantCalls(['X', 'Y']),
+      toolMsg('X', 40_000),
+      toolMsg('Y', 200),
+      assistantCalls(['Z']),
+      toolMsg('Z', 200),
+    ];
+    for (const budget of [2_000, 3_000, 4_000, 6_000, 8_000, 12_000]) {
+      const out = trimAgentHistory(msgs, budget);
+      expect(isValidSequence(out), `budget=${budget} 产生了非法序列`).toBe(true);
+      // 每条 assistant 声明的所有 tool_call 都必须有响应
+      const answered = new Set(out.filter((m) => m.role === 'tool').map((m) => m.tool_call_id));
+      for (const m of out) {
+        if (m.role === 'assistant' && m.tool_calls) {
+          for (const tc of m.tool_calls) {
+            expect(answered.has(tc.id), `budget=${budget}: tool_call ${tc.id} 无响应`).toBe(true);
+          }
+        }
+      }
+      // 最新消息永远保留
+      expect(out[out.length - 1]).toBe(msgs[msgs.length - 1]);
+    }
+  });
+
+  it('多 tool_call 组完整放下时整组保留', () => {
+    const msgs: ChatMessage[] = [
+      sys,
+      assistantCalls(['X', 'Y']),
+      toolMsg('X', 100),
+      toolMsg('Y', 100),
+      assistantCalls(['Z']),
+      toolMsg('Z', 100),
+    ];
+    const out = trimAgentHistory(msgs, 128_000);
+    expect(out.length).toBe(msgs.length);
+    expect(isValidSequence(out)).toBe(true);
+  });
 });

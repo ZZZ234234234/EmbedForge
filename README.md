@@ -30,11 +30,14 @@ EmbedForge 是一个**嵌入式 AI 开发 Agent**：接入任意 OpenAI 兼容�
 - **Agent 式多步流程**：LLM 先解析需求输出结构化规划（平台 / 芯片 / 功能模块 / 引脚分配 / 文件清单），再逐个生成源码文件
 - **内置 8 个平台模板**：STM32 (HAL+GCC) / ESP32 (ESP-IDF) / Arduino (PlatformIO) / 树莓派 Pico (Pico SDK) / AVR (avr-gcc) / MicroPython / Zephyr RTOS / 通用裸机 C
 - **本地优先**：支持 Ollama 等本地模型，代码与数据不出本机
-- **离线骨架模式**：`--skeleton-only` 无需 API Key，直接生成可扩展的工程骨架
+- **离线骨架模式**：`--skeleton-only` 无需 API Key，直接生成可扩展的工程骨架；STM32 骨架自带默认 `app.c/app.h`（PC13 心跳灯），离线也能直接 `make` 编出固件
 - **双入口**：命令行 CLI + 本地 Web 界面（`embedforge web`）
 - **OpenAI 兼容**：任意 `baseURL` + `model` + `apiKey` 即可接入
+- **实时进度（SSE）**：Web 界面生成时逐阶段显示「规划 → 逐文件生成 → 审查 → 编译 → 修复」实时进度，不再白屏等待 1~3 分钟；CLI 用 `--progress` 同步回显
 - **编译验证**：`--verify` 在写出工程后自动调用本地工具链真实编译一次，把结论与错误行写进工程 README；工具链缺失时明确跳过，不误判为代码问题
+- **编译失败自动修复闭环**：`--verify` 编译失败时自动解析报错文件 → 把错误与源码交给 LLM 修复 → 写盘 → 重新编译，最多 `--max-fix-rounds`（默认 2）轮；只允许修改应用层文件，HAL/CMSIS/启动文件/链接脚本/构建脚本一律不动，每轮改动记录写进 README
 - **长上下文会话**：会话记忆按模型上下文窗口（默认 128k，可 `--context-tokens` 调到 1M）动态装载，不再固定 10 轮；同时保留最近一次源码快照供迭代参照
+- **CI 真实出固件**：每次推送都在 GitHub Actions 里用 `arm-none-eabi-gcc` 把离线骨架工程编译成 `.elf/.bin`，模板可编译性不靠口说
 
 ## 🚀 快速开始
 
@@ -102,6 +105,20 @@ node dist/cli/index.js generate "STM32 DHT11 温湿度采集" --skill sensor-dht
 node dist/cli/index.js web --port 7788
 # 浏览器打开 http://127.0.0.1:7788
 ```
+
+生成过程通过 SSE 实时推送：右侧「实时进度」卡逐行显示当前在规划哪个工程、正在生成哪个文件、审查发现了几个问题、编译是否通过、第几轮自动修复——而不是提交后对着空白页面等。没有 API Key 时勾选「离线骨架模式」即可走通完整流程。
+
+### 编译验证与失败自动修复（v0.10.0）
+
+```bash
+# 写出工程后用本地工具链真实编译；失败则自动交给 AI 修复并重编，最多 2 轮
+node dist/cli/index.js generate "STM32F103 DHT11 温湿度 + OLED" --verify --progress
+
+# 只要编译结果、不要自动修复（--max-fix-rounds 0）
+node dist/cli/index.js generate "ESP32 WiFi 温湿度上报" --verify --max-fix-rounds 0
+```
+
+修复闭环的边界：只根据编译器输出定位 `plan.files` 里的**应用层**文件送修；`Drivers/`、CMSIS、启动文件、链接脚本、Makefile/CMake 一律不改，模型若想改这些文件会被直接丢弃。每轮「改了哪些文件、重编结果、首要错误」都写进工程 README 的「编译验证」一节。
 
 ## 📂 示例工程（Examples）
 
@@ -194,35 +211,51 @@ embedforge sessions
 ┌─────────────────────────────────────────────────────┐
 │  工程组装 writeProject                               │
 │  写入磁盘 + 生成工程 README（引脚表/构建说明/审查记录）│
+└──────────────────────┬──────────────────────────────┘
+                       ▼  （--verify）
+┌─────────────────────────────────────────────────────┐
+│  编译验证 + 自动修复闭环 verifyAndFix                │
+│  本地真实编译 → 失败则解析报错文件 → LLM 修复 → 重编  │
+│  （最多 N 轮，只改应用层文件；结论与改动写回 README） │
 └─────────────────────────────────────────────────────┘
 ```
 
 > Skills 知识模块在「需求解析」与「代码生成」两个阶段都会按触发词自动匹配注入。
+> 以上每个阶段都会通过进度事件（`ProgressEvent`）对外广播：CLI `--progress` 实时回显，Web 端经 SSE 渲染成实时进度卡。
 
 ## 📁 生成的工程结构示例（stm32）
 
 ```text
 my-project/
-├── Makefile            # 模板骨架
-├── stm32_flash.ld      # 模板骨架
-├── .gitignore          # 模板骨架
-├── README.md           # 自动生成（简介/引脚表/构建说明）
-└── Core/
-    ├── Inc/main.h      # AI 生成
-    └── Src/main.c      # AI 生成
+├── Makefile                    # 骨架（可切换 CMake / Keil / PlatformIO）
+├── STM32F103C8Tx_FLASH.ld      # 骨架：链接脚本
+├── startup_stm32f103xb.s       # 骨架：启动文件
+├── .gitignore                  # 骨架
+├── README.md                   # 自动生成（简介/引脚表/构建说明/审查记录/编译结果）
+├── Core/
+│   ├── Inc/
+│   │   ├── main.h              # 骨架：标准框架头
+│   │   └── app.h               # AI 生成（骨架自带可编译的默认实现，AI 成功生成时覆盖）
+│   └── Src/
+│       ├── main.c              # 骨架：HAL_Init / 时钟 / 调用 app_init()、app_loop()
+│       └── app.c               # AI 生成：全部业务逻辑
+└── Drivers/                    # 骨架：完整 STM32F1 HAL + CMSIS；BSP/ 下按需注入外设驱动
 ```
 
 ## 🗺️ Roadmap
 
 - [x] 8 大平台模板：STM32 / ESP32 / Arduino / Pico / AVR / MicroPython / Zephyr / 通用 C
-- [x] 附件上传（文本/代码 + 原理图图片多模态）与本地会话记忆、多轮迭代
+- [x] 附件上传（文本/代码 + 原理图图片多模态）与本地会话记忆、多轮迭代、长上下文动态装载
 - [x] 技能知识库（11 个内置专家技能 + 用户自定义 Markdown 技能，自动匹配注入）
 - [x] Agent 文件工具模式（`embedforge agent`：浏览/读取/修改已有工程，可选 shell 编译验证）
 - [x] 资深工程师代码审查（生成后自动审查并修复，记录写入工程 README）
-- [ ] 支持 Keil MDK / IAR / STM32CubeIDE 工程模板
-- [ ] FreeRTOS / RT-Thread 等 RTOS 选项（框架已由 freertos-rtos 技能覆盖）
+- [x] STM32 构建系统切换：Makefile / CMake / Keil MDK / PlatformIO
 - [x] 编译验证：`--verify` 本地真实编译（make / cmake / platformio），结论写入工程 README
-- [ ] 编译验证接入 GitHub Actions（需在 CI 里预装交叉工具链）
+- [x] 编译失败自动修复闭环（解析报错 → LLM 修复 → 重编，最多 2 轮，只改应用层文件）
+- [x] Web 端 SSE 实时进度流 + CLI `--progress`，离线骨架模式可走通全流程
+- [x] GitHub Actions 用 arm-none-eabi-gcc 真实编译骨架工程出 `.elf/.bin`
+- [ ] IAR / STM32CubeIDE (.ioc) 工程模板
+- [ ] FreeRTOS / RT-Thread 等 RTOS 选项（框架已由 freertos-rtos 技能覆盖）
 - [ ] 工程模板插件机制（用户自定义平台）
 
 ## 🛡️ 官方身份、防伪与维权
@@ -252,9 +285,11 @@ my-project/
 - Local-first: works with Ollama, data stays on your machine
 - Attachments: feed in datasheets / existing code (text) and schematics / pinout images (vision multimodal)
 - Session memory: iterate on the same project across turns (`--session <id>`), kept locally
-- Offline skeleton mode: no API key needed to scaffold a project
-- CLI + local Web UI (`embedforge web`)
+- Offline skeleton mode: no API key needed to scaffold a project (STM32 skeleton ships a compilable default `app.c`/`app.h`)
+- CLI + local Web UI (`embedforge web`) with real-time SSE progress (plan → generate → review → build → fix)
 - Any OpenAI-compatible endpoint (`--base-url` / `--model` / `--api-key` or `EMBEDFORGE_API_KEY`)
+- `--verify`: real local cross-compile after writing; on failure it parses the compiler errors, asks the LLM to fix only application-layer files, rebuilds (up to 2 rounds), and records everything in the project README
+- CI builds a real `.elf/.bin` from the skeleton with `arm-none-eabi-gcc` on every push
 
 **Author:** 爱吃孜然芥末 (GitHub: ZZZ234234234), an independent student project. Contact: 2014546082@qq.com. Brand identity and anti-impersonation terms: see [TRADEMARKS.md](TRADEMARKS.md).
 

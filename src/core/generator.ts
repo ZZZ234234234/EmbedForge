@@ -1,6 +1,6 @@
 import type { LlmClient } from './llm.js';
 import { defaultBuildSystem, getBuildFiles, getDriverFiles, PLATFORM_TEMPLATES, renderSkeleton } from './templates.js';
-import type { GeneratedFileResult, ProjectPlan } from './types.js';
+import type { GeneratedFileResult, ProgressHandler, ProjectPlan } from './types.js';
 
 /** 并发生成上限 */
 const CONCURRENCY = 3;
@@ -22,10 +22,17 @@ function asciiName(name: string): string {
 function buildSystemPrompt(plan: ProjectPlan, alreadyDone: string[], extraContext = '', skillsContext = ''): string {
   const template = PLATFORM_TEMPLATES[plan.platform];
   const driverFiles = getDriverFiles(plan.drivers || []);
+  const overridable = new Set(template.overridable ?? []);
+  const skeletonPromptPaths = new Set(template.skeleton.map((s) => s.path));
   const structureLines = [
-    ...template.skeleton.map((f) => `- ${f.path}（骨架，已存在）`),
+    ...template.skeleton.map((f) =>
+      overridable.has(f.path) && plan.files.includes(f.path)
+        ? `- ${f.path}（骨架里只有占位默认实现，请按需求重写并完整输出）`
+        : `- ${f.path}（骨架，已存在）`,
+    ),
     ...driverFiles.map((f) => `- ${f.path}（外设驱动模板，已存在，可直接 #include 调用）`),
-    ...plan.files.map((f) => `- ${f}（待生成）`),
+    // 已在上面标注为「重写」的可覆盖文件不再重复列为待生成
+    ...plan.files.filter((f) => !(overridable.has(f) && skeletonPromptPaths.has(f))).map((f) => `- ${f}（待生成）`),
   ].join('\n');
   return `你是一名有 10 年以上 ARM/MCU 量产项目经验的资深嵌入式软件工程师，正在为 "${plan.projectName}" 项目编写生产级代码。你的代码要能通过严格的技术评审。
 
@@ -114,6 +121,7 @@ export async function generateProject(
   plan: ProjectPlan,
   extraContext = '',
   skillsContext = '',
+  onProgress?: ProgressHandler,
 ): Promise<{ files: GeneratedFileResult[]; skeletonCount: number; aiGeneratedCount: number }> {
   const template = PLATFORM_TEMPLATES[plan.platform];
   const vars = {
@@ -166,15 +174,40 @@ export async function generateProject(
     })),
   ];
 
+  // 骨架里「可覆盖」的应用层文件（如 app.c/app.h）即使已存在，只要规划里列了就交给 AI 重写；
+  // 其余骨架/驱动/构建文件已存在，不再生成
+  const overridable = new Set(template.overridable ?? []);
+  const pending = plan.files.filter((p) => !skeletonPaths.has(p) || overridable.has(p));
+  let finished = 0;
   const aiFiles = await mapWithConcurrency(
-    plan.files.filter((p) => !skeletonPaths.has(p)),
+    pending,
     CONCURRENCY,
-    (filePath) => generateOneFile(client, plan, filePath, plan.files, extraContext, skillsContext),
+    async (filePath) => {
+      onProgress?.({ stage: 'generating', status: 'start', label: '生成源码', file: filePath, current: finished + 1, total: pending.length });
+      const r = await generateOneFile(client, plan, filePath, plan.files, extraContext, skillsContext);
+      finished++;
+      onProgress?.({
+        stage: 'generating',
+        status: r.status === 'ok' ? 'ok' : 'error',
+        label: r.status === 'ok' ? '已生成' : '生成失败',
+        file: filePath,
+        current: finished,
+        total: pending.length,
+        detail: r.status === 'ok' ? `${r.content?.length ?? 0} 字符` : r.error,
+      });
+      return r;
+    },
   );
 
+  // AI 成功生成了同名的可覆盖文件 → 丢弃骨架默认版，避免 files 里出现重复路径
+  // （否则 review/fixer 的 find() 会改到骨架版，而落盘的是后写的 AI 版，修复被吞掉）；
+  // AI 生成失败时保留骨架默认版，工程仍能编译
+  const aiOkPaths = new Set(aiFiles.filter((f) => f.status === 'ok').map((f) => f.path));
+  const keptSkeleton = skeletonFiles.filter((f) => !(overridable.has(f.path) && aiOkPaths.has(f.path)));
+
   return {
-    files: [...skeletonFiles, ...aiFiles],
-    skeletonCount: skeletonFiles.length,
+    files: [...keptSkeleton, ...aiFiles],
+    skeletonCount: keptSkeleton.length,
     aiGeneratedCount: aiFiles.filter((f) => f.status === 'ok').length,
   };
 }

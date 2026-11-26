@@ -414,12 +414,17 @@ export function trimAgentHistory(messages: ChatMessage[], contextTokens: number)
       (m) => m.role === 'assistant' && m.tool_calls?.some((tc) => tc.id === toolCallId),
     );
     const owner = ownerIdx >= 0 ? messages[ownerIdx] : undefined;
-    if (owner) {
+    // 补回 assistant 后，它声明的**每一个** tool_call 都必须有对应的 tool 响应，
+    // 否则被裁掉的那一半会成为悬空调用，端点同样返回 400。
+    // 例：assistant 调了 [X, Y]，预算只够留下 tool(Y) —— 这时不能只补 assistant 而丢掉 tool(X)。
+    const answered = new Set(kept.filter((m) => m.role === 'tool').map((m) => m.tool_call_id));
+    const complete = !!owner && (owner.tool_calls ?? []).every((tc) => answered.has(tc.id));
+    if (owner && complete) {
       kept.unshift(owner);
       used += cost(owner);
       break;
     }
-    // 找不到归属：丢弃这条 tool
+    // 找不到归属或归属不完整：丢弃这条孤悬的 tool，继续检查下一条
     kept.shift();
   }
 

@@ -32,7 +32,7 @@ const program = new Command();
 program
   .name('embedforge')
   .description('嵌入式 AI 开发 Agent：描述需求，生成完整工程文件；支持技能知识库与 Agent 文件工具')
-  .version('0.9.0');
+  .version('0.10.0');
 
 program
   .command('generate')
@@ -44,6 +44,8 @@ program
   .option('--context-tokens <n>', '模型上下文窗口（token），决定会话记忆能带多少轮历史（默认 128000）')
   .option('--verify', '写出工程后尝试本地编译验证（需已安装对应工具链，失败不影响生成）')
   .option('--verify-timeout <ms>', '编译验证超时毫秒数（默认 300000）')
+  .option('--max-fix-rounds <n>', '编译失败后自动修复的最大轮数（默认 2，0 关闭）', '2')
+  .option('--progress', '实时回显各阶段进度（规划/生成/审查/编译/修复）', false)
 .option('--provider <name>', `API 服务商预设：${Object.keys(PROVIDER_PRESETS).join(' | ')}（默认 deepseek）`)
   .option('--base-url <url>', 'OpenAI 兼容 API 端点（覆盖预设）')
   .option('--model <model>', '模型名（覆盖预设；图片识别需用多模态模型如 gpt-4o/qwen-vl）')
@@ -66,6 +68,7 @@ program
         console.warn('提示：--session 传空串会吞掉紧随其后的选项；新开会话请直接省略 --session。');
       }
       const sessionId = rawSession && rawSession.trim() ? rawSession : undefined;
+      const showProgress = Boolean(opts.progress);
       const { plan, result, skeletonOnly, session, skillsUsed, review, outDir, verify } = await runEmbedForge(
         requirement,
         llm,
@@ -76,12 +79,14 @@ program
           contextTokens: opts.contextTokens ? Number(opts.contextTokens) : undefined,
           verify: Boolean(opts.verify),
           verifyTimeoutMs: opts.verifyTimeout ? Number(opts.verifyTimeout) : undefined,
+          maxFixRounds: opts.maxFixRounds !== undefined ? Number(opts.maxFixRounds) : undefined,
           skeletonOnly: Boolean(opts.skeletonOnly),
           attachments,
           sessionId,
           skills: (opts.skill as string[]) ?? [],
           noSkills: Boolean(opts.noSkills),
           noReview: Boolean(opts.noReview),
+          onProgress: showProgress ? printProgress : undefined,
         },
       );
       printResult(plan, result, skeletonOnly, session.id, attachments.length, skillsUsed, review, verify);
@@ -245,6 +250,23 @@ function resolveLlm(opts: Record<string, string>): LlmConfig {
   };
 }
 
+const STAGE_ICON: Record<string, string> = {
+  planning: '📋', generating: '⌨️ ', reviewing: '🔎', writing: '💾', verifying: '🔧', fixing: '🩹', done: '🎉',
+};
+const STATUS_ICON: Record<string, string> = { start: '▸', ok: '✓', error: '✗', skip: '○' };
+
+/** CLI 实时进度回显（--progress）：每个阶段一行，带耗时 */
+function printProgress(ev: import('../core/types.js').ProgressEvent): void {
+  const icon = STATUS_ICON[ev.status] ?? '·';
+  const stage = STAGE_ICON[ev.stage] ?? '·';
+  const tail = ev.status === 'start' ? '' : ev.elapsedMs != null ? ` (${(ev.elapsedMs / 1000).toFixed(1)}s)` : '';
+  const where = ev.file ? ` ${ev.file}` : '';
+  const count = ev.total ? ` [${ev.current ?? 0}/${ev.total}]` : '';
+  const detail = ev.detail ? ` — ${ev.detail}` : '';
+  const color = ev.status === 'error' ? '\x1b[31m' : ev.status === 'ok' ? '\x1b[32m' : '\x1b[36m';
+  console.log(`  ${color}${icon} ${stage} ${ev.label}${where}${count}${tail}\x1b[0m${detail.length > 160 ? detail.slice(0, 160) + '…' : detail}`);
+}
+
 function printResult(
   plan: { projectName: string; platform: string; target: string; summary: string; pinout: { pin: string; signal: string }[]; modules: string[] },
   result: { outDir: string; skeletonCount: number; aiGeneratedCount: number; failedFiles: { path: string; error?: string }[]; elapsedMs: number; review?: { issues: { file: string; severity: string; description: string }[]; fixedFiles: unknown[] } | null },
@@ -287,6 +309,13 @@ function printResult(
       console.log(`  编译验证：❌ 失败（${verify.command}，退出码 ${verify.exitCode}）`);
       for (const e of verify.output.split(/\r?\n/).filter((l) => /error|错误|undefined reference|No such file/i.test(l)).slice(0, 6)) {
         console.log(`    ${e.trim()}`);
+      }
+    }
+    if (verify.fixAttempts?.length) {
+      console.log(`  自动修复：${verify.fixAttempts.length} 轮${verify.ok ? '（最终编译通过）' : '（仍未通过）'}`);
+      for (const a of verify.fixAttempts) {
+        const files = a.changedFiles.length ? a.changedFiles.join(', ') : '无有效改动';
+        console.log(`    第 ${a.round} 轮：${files} → ${a.ok ? '✅ 通过' : '❌ 仍失败'}`);
       }
     }
   }

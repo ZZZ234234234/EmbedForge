@@ -125,6 +125,24 @@ export const UI_HTML = `<!DOCTYPE html>
   .step .badge.fail{color:var(--red);}
   .step-expand{display:none;font-size:11px;color:var(--muted);padding:6px 10px;background:var(--bg);border-radius:0 0 6px 6px;margin-top:-4px;border:1px solid var(--border);border-top:none;line-height:1.6;}
   .step-expand.open{display:block;}
+  /* 实时进度卡（SSE 推送）：进行中转圈、完成打勾、失败打叉 */
+  .live{margin-top:8px;display:flex;flex-direction:column;gap:4px;}
+  .live-row{display:flex;align-items:center;gap:8px;font-size:11.5px;padding:5px 10px;background:var(--bg);border-radius:6px;border:1px solid var(--border);}
+  .live-row .spin{width:12px;height:12px;flex-shrink:0;border:2px solid var(--border);border-top-color:var(--accent);border-radius:50%;animation:spin 0.9s linear infinite;}
+  .live-row .dot{width:12px;text-align:center;flex-shrink:0;font-size:12px;}
+  .live-row.ok .dot{color:var(--green);}
+  .live-row.err .dot{color:var(--red);}
+  .live-row.skip .dot{color:var(--muted);}
+  .live-row .label{color:var(--text);font-weight:600;flex-shrink:0;}
+  .live-row .detail{color:var(--muted);flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+  .live-row .cnt{color:var(--accent2);font-size:10.5px;flex-shrink:0;font-variant-numeric:tabular-nums;}
+  .live-row.active{border-color:var(--accent);}
+  .live-row.err{border-color:var(--red);}
+  @keyframes spin{to{transform:rotate(360deg);}}
+  .live-filebar{display:flex;gap:3px;flex-wrap:wrap;padding:4px 10px 0;}
+  .live-filebar span{font-size:10px;padding:1px 6px;border-radius:8px;background:var(--bg3);color:var(--muted);border:1px solid transparent;}
+  .live-filebar span.ok{color:var(--green);border-color:rgba(166,227,161,0.3);}
+  .live-filebar span.err{color:var(--red);border-color:rgba(243,139,168,0.3);}
 
   .typing{display:flex;gap:4px;padding:10px 14px;}
   .typing span{width:7px;height:7px;border-radius:50%;background:var(--muted);animation:blink 1.2s infinite;}
@@ -340,6 +358,7 @@ export const UI_HTML = `<!DOCTYPE html>
         <option>zephyr</option><option>generic-c</option>
       </select>
       <label class="no-skills-row"><input type="checkbox" id="verifyChk"> 生成后编译验证（需本地工具链）</label>
+      <label class="no-skills-row"><input type="checkbox" id="skeletonChk"> 离线骨架模式（不调模型，无需 API Key，仅生成平台骨架）</label>
       <label>构建系统（STM32 支持四种）</label>
       <select id="buildSystem">
         <option value="make">Makefile (arm-none-eabi-gcc)</option>
@@ -661,7 +680,93 @@ document.addEventListener('click', function(e){
   }
 });
 
-/* ===== 发送 ===== */
+/* ===== 发送（SSE 流式：边生成边渲染实时步骤卡） ===== */
+var STAGE_ICON = { planning:'📋', generating:'⌨️', reviewing:'🔎', writing:'💾', verifying:'🔧', fixing:'🩹', done:'🎉' };
+var live = null;  // 当前实时进度卡状态：{ el, rows:{stage:el}, fixingCount, files:{path:el} }
+
+function liveReset(){
+  live = { el:null, rows:{}, fixingCount:0, files:{}, genRow:null, fileBar:null };
+}
+function liveRender(){
+  if(!live || !live.el) return;
+  var rows = Object.keys(live.rows).map(function(k){ return live.rows[k]; }).filter(Boolean);
+  live.el.innerHTML = '';
+  rows.forEach(function(r){ live.el.appendChild(r); });
+  if(live.fileBar) live.el.appendChild(live.fileBar);
+  historyEl.scrollTop = historyEl.scrollHeight;
+}
+function liveRow(stage, label, status, detail, cnt){
+  if(!live) return;
+  // fixing 阶段每轮单独一行（第 1 轮、第 2 轮…），其余阶段同一行原地更新
+  var key = (stage === 'fixing') ? ('fixing-' + live.fixingCount) : stage;
+  var row = live.rows[key];
+  if(!row){
+    row = document.createElement('div');
+    row.className = 'live-row';
+    row.innerHTML = '<span class="dot"></span><span class="label"></span><span class="detail"></span><span class="cnt"></span>';
+    live.rows[key] = row;
+  }
+  var icon = STAGE_ICON[stage] || '·';
+  var dot = row.querySelector('.dot');
+  row.className = 'live-row' + (status==='start' ? ' active' : status==='ok' ? ' ok' : status==='error' ? ' err' : status==='skip' ? ' skip' : '');
+  if(status === 'start'){
+    if(!dot.querySelector('.spin')){ dot.innerHTML = '<span class="spin"></span>'; }
+  } else {
+    dot.textContent = status==='ok' ? '✓' : status==='error' ? '✗' : '○';
+  }
+  row.querySelector('.label').textContent = icon + ' ' + label;
+  row.querySelector('.detail').textContent = detail || '';
+  row.querySelector('.detail').title = detail || '';
+  row.querySelector('.cnt').textContent = cnt || '';
+  liveRender();
+}
+function liveFile(path, status){
+  if(!live) return;
+  if(!live.fileBar){
+    live.fileBar = document.createElement('div');
+    live.fileBar.className = 'live-filebar';
+  }
+  var name = path.split('/').pop();
+  var span = live.files[path];
+  if(!span){
+    span = document.createElement('span');
+    span.textContent = name;
+    span.title = path;
+    live.files[path] = span;
+    live.fileBar.appendChild(span);
+  }
+  span.className = status === 'ok' ? 'ok' : status === 'error' ? 'err' : '';
+}
+function onProgressEvent(ev){
+  termLog(ev.label + (ev.file ? ' · ' + ev.file : '') + (ev.detail ? ' · ' + ev.detail : ''), ev.status === 'error' ? 'err' : ev.status === 'ok' ? 'ok' : 'info');
+  if(ev.stage === 'fixing' && ev.status === 'start') live.fixingCount++;
+  if(ev.stage === 'generating' && ev.file){
+    liveFile(ev.file, ev.status);
+    var cnt = (ev.current && ev.total) ? (ev.current + '/' + ev.total) : '';
+    // 生成阶段：聚合成一行计数，避免 8 个文件刷 16 行
+    liveRow('generating', '生成源码', ev.status === 'start' ? 'start' : (ev.status === 'error' ? 'error' : 'start'), ev.file, cnt);
+    return;
+  }
+  var cnt = (ev.current && ev.total) ? (ev.current + '/' + ev.total) : '';
+  liveRow(ev.stage, ev.label, ev.status, ev.detail, cnt);
+}
+
+/* 解析 SSE 文本流：按空行分事件，取 event: 与 data: 行 */
+function parseSse(buffer, onEvent){
+  var idx;
+  while((idx = buffer.indexOf('\n\n')) >= 0){
+    var chunk = buffer.slice(0, idx); buffer = buffer.slice(idx + 2);
+    var evName = 'message', data = '';
+    chunk.split('\n').forEach(function(line){
+      if(line.indexOf(':') === 0) return;          // 注释/心跳
+      if(line.indexOf('event:') === 0) evName = line.slice(6).trim();
+      else if(line.indexOf('data:') === 0) data += line.slice(5).trim();
+    });
+    if(data){ try{ onEvent(evName, JSON.parse(data)); }catch(e){ /* 忽略坏帧 */ } }
+  }
+  return buffer;
+}
+
 function send(){
   if(state.sending) return;
   var req = reqInput.value.trim();
@@ -669,10 +774,23 @@ function send(){
   state.sending = true;
   sendBtn.disabled = true;
   sendBtn.textContent = '生成中…';
-  renderHistory(true);
   termLog('收到需求: ' + req, 'info');
 
-  fetch('/api/generate', {
+  // 先把用户气泡 + 实时进度卡挂上去，再发请求
+  var userTurn = document.createElement('div');
+  userTurn.className = 'turn user';
+  userTurn.innerHTML = '<div class="who">你</div><div class="bubble">'+esc(req)+'</div>';
+  historyEl.appendChild(userTurn);
+  var aiTurn = document.createElement('div');
+  aiTurn.className = 'turn ai';
+  aiTurn.innerHTML = '<div class="bubble"><div class="meta">Agent 正在工作…</div><div class="live"></div></div>';
+  historyEl.appendChild(aiTurn);
+  liveReset();
+  live.el = aiTurn.querySelector('.live');
+  liveRow('planning', '解析需求 · 工程规划', 'start', '连接模型…');
+  historyEl.scrollTop = historyEl.scrollHeight;
+
+  fetch('/api/generate/stream', {
     method:'POST',
     headers:{'Content-Type':'application/json'},
     body: JSON.stringify({
@@ -684,64 +802,87 @@ function send(){
       buildSystem: document.getElementById('buildSystem').value,
       contextTokens: Number(document.getElementById('contextTokens').value) || undefined,
       verify: document.getElementById('verifyChk').checked,
+      skeletonOnly: document.getElementById('skeletonChk').checked,
       attachments: state.attachments,
       sessionId: state.sessionId,
       skills: getSelectedSkills(),
       noSkills: document.getElementById('noSkills').checked
     })
-  }).then(function(r){ return r.json().then(function(d){ return {ok:r.ok, data:d}; }); })
-    .then(function(res){
-      state.sending = false;
-      sendBtn.disabled = false;
-      sendBtn.textContent = '生成';
-      if(!res.ok){
-        termLog('生成失败: ' + (res.data.error || '未知错误'), 'err');
-        alert('生成失败：' + (res.data.error || '未知错误'));
-        renderHistory();
-        return;
-      }
-      state.sessionId = res.data.session.id;
-      state.turns = res.data.session.turns || [];
-      state.latestPlan = res.data.plan;
-      state.latestResult = res.data.result;
-      state.selected = state.turns.length - 1;
-      document.getElementById('sessLabel').innerHTML = '会话 <span class="pill">'+esc(state.sessionId)+'</span> · 第 '+state.turns.length+' 轮';
-      reqInput.value = '';
-
-      // 终端输出步骤
-      var plan = res.data.plan;
-      var result = res.data.result;
-      termLog('规划完成: ' + plan.projectName + ' (' + plan.platform + ' / ' + plan.target + ')', 'ok');
-      termLog('文件生成: 模板骨架 ' + result.skeletonCount + ' 个 + AI 生成 ' + result.aiGeneratedCount + ' 个', 'ok');
-      if(result.failedFiles && result.failedFiles.length){
-        result.failedFiles.forEach(function(f){ termLog('文件失败: ' + f.path + ' - ' + (f.error||'未知'), 'err'); });
-      }
-      if(res.data.review){
-        var rv = res.data.review;
-        if(rv.issues && rv.issues.length){
-          termLog('代码审查: 发现 ' + rv.issues.length + ' 个问题，自动修复 ' + (rv.fixedFiles?rv.fixedFiles.length:0) + ' 个文件', 'warn');
-        } else {
-          termLog('代码审查: 未发现问题', 'ok');
-        }
-      }
-      termLog('工程已写入: ./generated/' + plan.projectName, 'ok');
-
-      renderHistory();
-      renderFileTree();
-      // 自动打开第一个 AI 生成的文件
-      if(result.files && result.files.length){
-        var firstAi = result.files.find(function(f){ return f.status === 'ok' && f.content && f.path.indexOf('Core/Src/app') >= 0; });
-        if(firstAi) openFile(firstAi.path);
-      }
-    })
-    .catch(function(e){
-      state.sending = false;
-      sendBtn.disabled = false;
-      sendBtn.textContent = '生成';
-      termLog('请求异常: ' + e.message, 'err');
-      alert('请求异常：' + e.message);
-      renderHistory();
+  }).then(function(r){
+    if(!r.ok){ return r.text().then(function(t){ throw new Error(t || ('HTTP ' + r.status)); }); }
+    if(!r.body){ throw new Error('浏览器不支持流式响应'); }
+    var reader = r.body.getReader();
+    var decoder = new TextDecoder();
+    var buffer = '';
+    var finished = false;
+    function pump(){
+      return reader.read().then(function(res){
+        if(res.done){ return; }
+        buffer += decoder.decode(res.value, { stream:true });
+        buffer = parseSse(buffer, function(name, data){
+          if(name === 'progress'){ onProgressEvent(data); }
+          else if(name === 'done'){ finished = true; finalize(data); }
+          else if(name === 'error'){ throw new Error(data.error || '生成失败'); }
+        });
+        return pump();
+      });
+    }
+    return pump().then(function(){
+      if(!finished){ throw new Error('连接提前结束，未收到结果'); }
     });
+  }).catch(function(e){
+    state.sending = false;
+    sendBtn.disabled = false;
+    sendBtn.textContent = '生成';
+    termLog('请求异常: ' + e.message, 'err');
+    if(live && live.el){ liveRow('done', '失败：' + e.message, 'error', ''); }
+    alert('请求异常：' + e.message);
+  });
+
+  function finalize(data){
+    state.sending = false;
+    sendBtn.disabled = false;
+    sendBtn.textContent = '生成';
+    state.sessionId = data.session.id;
+    state.turns = data.session.turns || [];
+    state.latestPlan = data.plan;
+    state.latestResult = data.result;
+    state.selected = state.turns.length - 1;
+    document.getElementById('sessLabel').innerHTML = '会话 <span class="pill">'+esc(state.sessionId)+'</span> · 第 '+state.turns.length+' 轮';
+    reqInput.value = '';
+
+    var plan = data.plan, result = data.result;
+    if(result.failedFiles && result.failedFiles.length){
+      result.failedFiles.forEach(function(f){ termLog('文件失败: ' + f.path + ' - ' + (f.error||'未知'), 'err'); });
+    }
+    if(data.review){
+      var rv = data.review;
+      if(rv.issues && rv.issues.length){
+        termLog('代码审查: 发现 ' + rv.issues.length + ' 个问题，自动修复 ' + (rv.fixedFiles?rv.fixedFiles.length:0) + ' 个文件', 'warn');
+      } else {
+        termLog('代码审查: 未发现问题', 'ok');
+      }
+    }
+    var v = data.verify;
+    if(v && v.attempted){
+      if(v.ok){
+        termLog('编译验证: ✅ 通过（' + v.command + '，' + (v.elapsedMs/1000).toFixed(1) + 's' + (v.fixAttempts && v.fixAttempts.length ? '，经 ' + v.fixAttempts.length + ' 轮自动修复' : '') + '）', 'ok');
+      } else {
+        termLog('编译验证: ❌ 失败（' + v.command + '）', 'err');
+      }
+    } else if(v){
+      termLog('编译验证: 未执行（' + (v.reason||'') + '）', 'warn');
+    }
+    termLog('工程已写入: ' + result.outDir, 'ok');
+
+    renderHistory();
+    renderFileTree();
+    loadSessions(false);
+    if(result.files && result.files.length){
+      var firstAi = result.files.find(function(f){ return f.status === 'ok' && f.content && f.path.indexOf('Core/Src/app') >= 0; });
+      if(firstAi) openFile(firstAi.path);
+    }
+  }
 }
 sendBtn.addEventListener('click', send);
 reqInput.addEventListener('keydown', function(e){
@@ -789,8 +930,9 @@ function renderHistory(showTyping){
             + '<span class="detail">未执行：'+esc(v.reason||'工具链不可用')+'</span></div>';
         } else if(v.ok){
           var sz = (v.artifactSize!=null) ? ('，产物 '+v.artifactSize+' 字节') : '';
+          var fixed = (v.fixAttempts && v.fixAttempts.length) ? ('，经 '+v.fixAttempts.length+' 轮自动修复后通过') : '';
           stepsHtml += '<div class="step"><span class="icon">✅</span><span class="label">编译验证</span>'
-            + '<span class="detail">通过（'+esc(v.command)+'，'+(v.elapsedMs/1000).toFixed(1)+'s'+sz+'）</span>'
+            + '<span class="detail">通过（'+esc(v.command)+'，'+(v.elapsedMs/1000).toFixed(1)+'s'+sz+fixed+'）</span>'
             + '<span class="badge ok">PASS</span></div>';
         } else {
           stepsHtml += '<div class="step"><span class="icon">❌</span><span class="label">编译验证</span>'
@@ -803,6 +945,13 @@ function renderHistory(showTyping){
             stepsHtml += '<div class="step-expand" style="display:block;border-color:var(--red);color:var(--red);">'
               + errLines.map(function(l){ return esc(l.trim()); }).join('<br/>') + '</div>';
           }
+        }
+        if(v.fixAttempts && v.fixAttempts.length){
+          v.fixAttempts.forEach(function(a){
+            stepsHtml += '<div class="step"><span class="icon">🩹</span><span class="label">自动修复 · 第 '+a.round+' 轮</span>'
+              + '<span class="detail">'+esc(a.changedFiles.length ? a.changedFiles.join(', ') : '无有效改动')+'</span>'
+              + '<span class="badge '+(a.ok?'ok':'fail')+'" style="'+(a.ok?'':'background:rgba(243,139,168,0.15);color:var(--red);')+'">'+(a.ok?'PASS':'FAIL')+'</span></div>';
+          });
         }
       }
       stepsHtml += '</div>';

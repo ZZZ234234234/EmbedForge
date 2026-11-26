@@ -28,3 +28,51 @@ jobs:
 
       - name: Build
         run: npm run build
+
+  # 用真实 ARM 工具链把「离线骨架模式」生成的 STM32 工程编译成固件，
+  # 证明模板（HAL + CMSIS + Makefile + 链接脚本）在干净环境里开箱即可编译。
+  stm32-firmware:
+    name: STM32 skeleton → real firmware
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build EmbedForge
+        run: npm run build
+
+      - name: Install ARM GNU toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-arm-none-eabi binutils-arm-none-eabi libnewlib-arm-none-eabi make
+          arm-none-eabi-gcc --version | head -n1
+
+      - name: Generate STM32 skeleton project (offline, no API key)
+        run: |
+          node dist/cli/index.js generate "STM32F103C8T6 blink LED" \
+            --platform stm32 --build-system make --skeleton-only --no-skills --out ./ci-out/project
+          test -f ci-out/project/Makefile || { echo "Makefile not generated"; exit 1; }
+          test -f ci-out/project/Core/Src/app.c || { echo "default app.c missing"; exit 1; }
+
+      - name: Build firmware
+        working-directory: ci-out/project
+        run: |
+          make -j"$(nproc)"
+          ls -la build/
+
+      - name: Check firmware artifacts
+        working-directory: ci-out/project
+        run: |
+          elf="$(find build -name '*.elf' | head -n1)"
+          bin="$(find build -name '*.bin' | head -n1)"
+          test -s "$elf" || { echo "no .elf produced"; exit 1; }
+          test -s "$bin" || { echo "no .bin produced"; exit 1; }
+          arm-none-eabi-size "$elf"
+          echo "Firmware OK: $(basename "$elf") / $(basename "$bin")"

@@ -171,6 +171,12 @@ export interface PlatformTemplate {
   skeleton: SkeletonFile[];
   /** 当 AI 规划未给出文件清单时，默认由 AI 生成的源文件 */
   defaultAiFiles: string[];
+  /**
+   * 骨架自带「默认实现」的应用层文件（如 STM32 的 app.c / app.h）。
+   * AI 生成了同名文件就以 AI 版本覆盖；AI 未生成或失败时保留默认实现，
+   * 保证离线骨架模式（--skeleton-only）也能独立编译出固件。
+   */
+  overridable?: string[];
 }
 
 /** 将 {{NAME}} 占位符替换为实际值 */
@@ -261,6 +267,8 @@ build_flags =
         '需要 arm-none-eabi-gcc。先按目标芯片在 Makefile 中设置 MCU 型号，make 编译，st-flash write build/*.bin 0x08000000 烧录',
     },
     defaultAiFiles: ['Core/Src/app.c', 'Core/Inc/app.h'],
+    // 骨架自带 PC13 闪烁的默认 app.c/app.h，让 --skeleton-only 也能编出固件；AI 生成同名文件时覆盖
+    overridable: ['Core/Src/app.c', 'Core/Inc/app.h'],
     skeleton: loadStm32Skeleton(),
   },
 

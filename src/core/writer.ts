@@ -119,6 +119,17 @@ function buildProjectReadme(
         lines.push('```');
       }
     }
+    // 自动修复闭环记录：首轮编译失败 → LLM 修复 → 重编，让读者知道代码是自愈过的
+    if (verify.fixAttempts?.length) {
+      lines.push('');
+      lines.push('首次编译未通过，Agent 自动修复了以下轮次：');
+      lines.push('');
+      for (const a of verify.fixAttempts) {
+        const files = a.changedFiles.length ? a.changedFiles.map((f) => `\`${f}\``).join('、') : '（无有效改动）';
+        lines.push(`- 第 ${a.round} 轮：修改 ${files} → ${a.ok ? '✅ 重新编译通过' : '❌ 仍未通过'}`);
+        if (a.errors[0]) lines.push(`  - 首要错误：\`${a.errors[0].replace(/`/g, "'")}\``);
+      }
+    }
   }
   if (aiFailed.length) {
     lines.push('');

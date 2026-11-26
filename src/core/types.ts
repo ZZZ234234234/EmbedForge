@@ -194,6 +194,18 @@ export interface ReviewResult {
 
 /* ================= 编译验证 ================= */
 
+/** 一轮"编译失败 → LLM 修复 → 重新编译"的记录 */
+export interface FixAttempt {
+  /** 第几轮（从 1 开始） */
+  round: number;
+  /** 本轮编译器报错摘要（最多若干条） */
+  errors: string[];
+  /** 本轮 LLM 修改的文件（相对工程根目录） */
+  changedFiles: string[];
+  /** 修复后重新编译是否通过 */
+  ok: boolean;
+}
+
 /** 一次本地编译验证的结果 */
 export interface VerifyResult {
   /** 是否真的执行了编译（环境缺工具链时为 false） */
@@ -214,4 +226,38 @@ export interface VerifyResult {
   reason?: string;
   /** 耗时（毫秒） */
   elapsedMs: number;
+  /** 编译失败后触发的自动修复记录（未触发修复时为空） */
+  fixAttempts?: FixAttempt[];
 }
+
+/* ================= 生成进度（SSE / CLI 回显） ================= */
+
+export type ProgressStage =
+  | 'planning'
+  | 'generating'
+  | 'reviewing'
+  | 'writing'
+  | 'verifying'
+  | 'fixing'
+  | 'done';
+
+export type ProgressStatus = 'start' | 'ok' | 'error' | 'skip';
+
+/** 生成管线各阶段事件；Web 端经 SSE 实时渲染，CLI 端可选回显 */
+export interface ProgressEvent {
+  stage: ProgressStage;
+  /** 人类可读标签（中文） */
+  label: string;
+  status: ProgressStatus;
+  /** generating 阶段：正在处理的文件 */
+  file?: string;
+  /** 进度计数 */
+  current?: number;
+  total?: number;
+  /** 附加信息（审查问题数、编译错误摘要、修复轮次等） */
+  detail?: string;
+  /** 耗时（毫秒，status 为 ok/error 时） */
+  elapsedMs?: number;
+}
+
+export type ProgressHandler = (ev: ProgressEvent) => void;

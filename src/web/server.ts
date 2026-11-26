@@ -1,8 +1,8 @@
 import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import { attachmentFromContent, openFolder, runEmbedForge } from '../index.js';
+import { attachmentFromContent, openFolder, runEmbedForge, type GenerateOptions } from '../index.js';
 import { SessionStore } from '../core/context.js';
 import { loadAllSkills } from '../core/skills.js';
-import type { LlmConfig, WebServerConfig } from '../core/types.js';
+import type { LlmConfig, ProgressEvent, WebServerConfig } from '../core/types.js';
 import { UI_HTML } from './ui.js';
 
 /** 请求体上限：图片 base64 后较大，放宽到 12MB */
@@ -33,6 +33,76 @@ interface RawAttachment {
   name?: string;
   kind?: 'text' | 'image';
   content?: string;
+}
+
+interface GenerateBody {
+  requirement?: string;
+  baseURL?: string;
+  model?: string;
+  apiKey?: string;
+  platform?: string;
+  buildSystem?: string;
+  sessionId?: string;
+  contextTokens?: number;
+  verify?: boolean;
+  maxFixRounds?: number;
+  /** 离线骨架模式：不调 LLM，仅生成平台骨架（无 API Key 也能演示全流程） */
+  skeletonOnly?: boolean;
+  attachments?: RawAttachment[];
+  skills?: string[];
+  noSkills?: boolean;
+}
+
+/** 解析 Web 请求体 → LLM 配置 + 生成选项（普通接口与 SSE 接口共用） */
+function buildGenerateRequest(body: GenerateBody, defaults: Partial<LlmConfig>): {
+  requirement: string;
+  llm: LlmConfig;
+  opts: GenerateOptions;
+} {
+  const requirement = (body.requirement ?? '').trim();
+  if (!requirement) throw new Error('缺少需求描述');
+  const attachments = (body.attachments ?? [])
+    .filter((a) => a.name && a.content && a.kind)
+    .map((a) => attachmentFromContent(a.name!, a.content!, a.kind!));
+
+  const llm: LlmConfig = {
+    provider: 'web',
+    baseURL: body.baseURL?.trim() || defaults.baseURL || 'http://localhost:11434/v1',
+    model: body.model?.trim() || defaults.model || 'qwen2.5:7b',
+    apiKey: body.apiKey?.trim() || defaults.apiKey || undefined,
+    contextTokens: body.contextTokens && body.contextTokens > 0 ? body.contextTokens : defaults.contextTokens,
+  };
+  const opts: GenerateOptions = {
+    platform: body.platform || undefined,
+    buildSystem: body.buildSystem || undefined,
+    outDir: './generated',
+    attachments,
+    sessionId: body.sessionId,
+    contextTokens: body.contextTokens && body.contextTokens > 0 ? body.contextTokens : undefined,
+    verify: Boolean(body.verify),
+    maxFixRounds: typeof body.maxFixRounds === 'number' ? body.maxFixRounds : undefined,
+    skeletonOnly: Boolean(body.skeletonOnly),
+    skills: body.skills,
+    noSkills: body.noSkills,
+  };
+  return { requirement, llm, opts };
+}
+
+/** 把流式接口的最终结果整理成与普通接口一致的响应体 */
+function buildGenerateResponse(r: Awaited<ReturnType<typeof runEmbedForge>>) {
+  return {
+    plan: r.plan,
+    result: r.result,
+    review: r.review,
+    verify: r.result.verify ?? null,
+    skillsUsed: r.skillsUsed.map((s) => s.name),
+    session: { id: r.session.id, turns: r.session.turns },
+  };
+}
+
+/** SSE：写一条事件（严格按规范 `event:` / `data:` 行，字段名前不能有空格） */
+function sseWrite(res: ServerResponse, event: string, data: unknown): void {
+  res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
 }
 
 /** 启动 EmbedForge Web UI（本地服务） */
@@ -99,61 +169,70 @@ export function startWebServer(
         });
         return;
       }
-      if (req.method === 'POST' && url === '/api/generate') {
+      if (req.method === 'POST' && (url === '/api/generate' || url === '/api/generate/stream')) {
+        const streaming = url.endsWith('/stream');
         const raw = await readBody(req);
-        const body = JSON.parse(raw) as {
-          requirement?: string;
-          baseURL?: string;
-          model?: string;
-          apiKey?: string;
-          platform?: string;
-          buildSystem?: string;
-          sessionId?: string;
-          contextTokens?: number;
-          verify?: boolean;
-          attachments?: RawAttachment[];
-          skills?: string[];
-          noSkills?: boolean;
-        };
-        const requirement = (body.requirement ?? '').trim();
-        if (!requirement) {
-          sendJson(res, 400, { error: '缺少需求描述' });
+        let requirement: string;
+        let llm: LlmConfig;
+        let opts: GenerateOptions;
+        try {
+          ({ requirement, llm, opts } = buildGenerateRequest(JSON.parse(raw) as GenerateBody, defaults));
+        } catch (err) {
+          sendJson(res, 400, { error: (err as Error).message });
           return;
         }
-        const attachments = (body.attachments ?? [])
-          .filter((a) => a.name && a.content && a.kind)
-          .map((a) => attachmentFromContent(a.name!, a.content!, a.kind!));
 
-        const llm: LlmConfig = {
-          provider: 'web',
-          baseURL: body.baseURL?.trim() || defaults.baseURL || 'http://localhost:11434/v1',
-          model: body.model?.trim() || defaults.model || 'qwen2.5:7b',
-          apiKey: body.apiKey?.trim() || defaults.apiKey || undefined,
-          contextTokens: body.contextTokens && body.contextTokens > 0 ? body.contextTokens : defaults.contextTokens,
-        };
         console.log(
-          `[generate] baseURL=${llm.baseURL} model=${llm.model} hasKey=${Boolean(llm.apiKey)} platform=${body.platform || 'auto'} req="${requirement.slice(0, 60)}"`,
+          `[generate${streaming ? ' stream' : ''}] baseURL=${llm.baseURL} model=${llm.model} hasKey=${Boolean(llm.apiKey)} platform=${opts.platform || 'auto'} req="${requirement.slice(0, 60)}"`,
         );
-        const { plan, result, session, outDir } = await runEmbedForge(requirement, llm, {
-          platform: body.platform || undefined,
-          buildSystem: body.buildSystem || undefined,
-          outDir: './generated',
-          attachments,
-          sessionId: body.sessionId,
-          contextTokens: body.contextTokens && body.contextTokens > 0 ? body.contextTokens : undefined,
-          verify: Boolean(body.verify),
-          skills: body.skills,
-          noSkills: body.noSkills,
-        });
-        if (result.failedFiles.length) {
-          for (const f of result.failedFiles) {
+
+        if (streaming) {
+          // SSE 流式接口：各阶段进度实时推送，结束时推一条 done 事件携带完整结果
+          res.writeHead(200, {
+            'Content-Type': 'text/event-stream; charset=utf-8',
+            'Cache-Control': 'no-cache, no-transform',
+            Connection: 'keep-alive',
+            'X-Accel-Buffering': 'no',
+          });
+          res.write(': connected\n\n');
+          // 注意：Node 新版里 req 的 'close' 在请求体读完后就会触发，不能用它判断客户端断开；
+          // 应监听 res 的 close，并用 writableEnded 区分「我们正常 end()」与「客户端中途断开」。
+          let closed = false;
+          res.on('close', () => {
+            if (!res.writableEnded) closed = true;
+          });
+          const push = (event: string, data: unknown) => {
+            if (!closed) sseWrite(res, event, data);
+          };
+          opts.onProgress = (ev: ProgressEvent) => push('progress', ev);
+          try {
+            const r = await runEmbedForge(requirement, llm, opts);
+            openFolder(r.outDir);
+            if (r.result.failedFiles.length) {
+              for (const f of r.result.failedFiles) console.error(`[generate] FAILED ${f.path}: ${f.error ?? 'unknown'}`);
+            } else {
+              console.log(`[generate] OK ${r.result.aiGeneratedCount} AI files generated`);
+            }
+            push('done', buildGenerateResponse(r));
+          } catch (err) {
+            console.error(`[generate] ERROR ${(err as Error).message}`);
+            push('error', { error: (err as Error).message });
+          } finally {
+            res.end();
+          }
+          return;
+        }
+
+        const r = await runEmbedForge(requirement, llm, opts);
+        if (r.result.failedFiles.length) {
+          for (const f of r.result.failedFiles) {
             console.error(`[generate] FAILED ${f.path}: ${f.error ?? 'unknown'}`);
           }
         } else {
-          console.log(`[generate] OK ${result.aiGeneratedCount} AI files generated`);
+          console.log(`[generate] OK ${r.result.aiGeneratedCount} AI files generated`);
         }
-        openFolder(outDir);
-        sendJson(res, 200, { plan, result, verify: result.verify ?? null, session: { id: session.id, turns: session.turns } });
+        openFolder(r.outDir);
+        sendJson(res, 200, buildGenerateResponse(r));
         return;
       }
       res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
