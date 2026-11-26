@@ -11,8 +11,9 @@ import {
   renderSkeleton,
   supportedBuildSystems,
 } from '../src/core/templates.js';
-import { fallbackPlan, normalizeBuildSystem } from '../src/core/planner.js';
+import { detectPlatform, detectTarget, fallbackPlan, normalizeBuildSystem } from '../src/core/planner.js';
 import { writeProject } from '../src/core/writer.js';
+import { runEmbedForge } from '../src/index.js';
 import type { ProjectPlan } from '../src/core/types.js';
 
 const dirs: string[] = [];
@@ -84,6 +85,62 @@ describe('fallbackPlan', () => {
     const p = fallbackPlan('micropython 温湿度');
     expect(p.files).toContain('main.py');
     expect(p.buildSystem).toBe('none (interpreted)');
+  });
+});
+
+describe('detectPlatform / detectTarget', () => {
+  it('关键词推断与规则回退同一套规则', () => {
+    expect(detectPlatform('STM32F103C8T6 心跳灯，PC13 每 500ms 翻转')).toBe('stm32');
+    expect(detectPlatform('ESP32 连 WiFi 走 MQTT')).toBe('esp32');
+    expect(detectPlatform('Arduino Uno 舵机控制')).toBe('arduino');
+    expect(detectPlatform('atmega328p 串口通信')).toBe('avr');
+    expect(detectPlatform('一个 LED 闪烁程序')).toBe('generic-c');
+    expect(detectPlatform('esp32 上跑 micropython')).toBe('micropython');
+  });
+  it('从需求里抓芯片型号作为 target', () => {
+    expect(detectTarget('STM32F103C8T6 心跳灯')).toBe('STM32F103C8T6');
+    expect(detectTarget('用 esp32-s3 做一个 web 服务器')).toBe('ESP32-S3');
+    expect(detectTarget('Arduino Uno 控制舵机')).toBe('ARDUINO UNO');
+    expect(detectTarget('做一个呼吸灯')).toBe('未指定');
+  });
+});
+
+describe('runEmbedForge · 离线骨架模式', () => {
+  const llm = { provider: 'test', baseURL: 'http://127.0.0.1:9/v1', apiKey: 'test-key', model: 'test-model' };
+
+  it('未指定平台时按需求关键词推断，而不是一律落到 generic-c', async () => {
+    const outDir = mkdtempSync(join(tmpdir(), 'ef-skel-'));
+    dirs.push(outDir);
+    const events: string[] = [];
+    const { plan, result, skeletonOnly } = await runEmbedForge('STM32F103C8T6 心跳灯：PC13 LED 每 500ms 翻转', llm, {
+      skeletonOnly: true,
+      noSkills: true,
+      outDir,
+      sessionStoreDir: join(outDir, '.sessions'),
+      onProgress: (ev) => events.push(`${ev.stage}:${ev.status}`),
+    });
+    expect(skeletonOnly).toBe(true);
+    expect(plan.platform).toBe('stm32');
+    expect(plan.target).toBe('STM32F103C8T6');
+    expect(plan.buildSystem).toBe('make');
+    expect(existsSync(join(outDir, 'Core/Src/main.c'))).toBe(true);
+    expect(existsSync(join(outDir, 'Core/Src/app.c'))).toBe(true);
+    expect(result.files.some((f) => f.path === 'Makefile')).toBe(true);
+    expect(events).toContain('planning:ok');
+    expect(events).toContain('done:ok');
+  });
+
+  it('显式指定平台时以指定值为准', async () => {
+    const outDir = mkdtempSync(join(tmpdir(), 'ef-skel-'));
+    dirs.push(outDir);
+    const { plan } = await runEmbedForge('STM32F103 点灯', llm, {
+      skeletonOnly: true,
+      noSkills: true,
+      platform: 'arduino',
+      outDir,
+      sessionStoreDir: join(outDir, '.sessions'),
+    });
+    expect(plan.platform).toBe('arduino');
   });
 });
 

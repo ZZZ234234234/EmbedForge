@@ -9,7 +9,7 @@ import {
 } from './core/context.js';
 import { generateProject } from './core/generator.js';
 import { LlmClient, LlmError } from './core/llm.js';
-import { normalizeBuildSystem, planProject } from './core/planner.js';
+import { detectPlatform, detectTarget, normalizeBuildSystem, planProject } from './core/planner.js';
 import { reviewGeneratedProject } from './core/reviewer.js';
 import {
   buildSkillsContext,
@@ -164,12 +164,15 @@ export async function runEmbedForge(
   let plan: ProjectPlan;
   const planStarted = Date.now();
   if (skeletonOnly) {
-    const platform = (opts.platform ?? 'generic-c') as PlatformId;
+    // 未显式指定平台时按需求关键词推断（与规则回退同一套规则），避免一律落到 generic-c
+    const hint = (opts.platform ?? '').trim().toLowerCase();
+    const platform = (hint && getPlatform(hint) ? hint : detectPlatform(requirement)) as PlatformId;
     if (!getPlatform(platform)) throw new Error(`不支持的平台: ${platform}`);
+    const target = detectTarget(requirement);
     plan = {
-      projectName: sanitizeDirName(requirement),
+      projectName: sanitizeDirName(`${target === '未指定' ? 'embedded' : target}-skeleton`),
       platform,
-      target: '未指定',
+      target,
       summary: requirement,
       modules: [],
       pinout: [],

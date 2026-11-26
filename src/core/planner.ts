@@ -81,28 +81,35 @@ function sanitizeName(name: string): string {
   return clean || 'embedded-project';
 }
 
+/** 按需求关键词推断平台（规则回退与离线骨架模式共用；无法识别时 generic-c） */
+export function detectPlatform(requirement: string): PlatformId {
+  const text = requirement.toLowerCase();
+  if (/(micropython|upy\b)/.test(text)) return 'micropython';
+  if (/(zephyr)/.test(text)) return 'zephyr';
+  if (/(pico|rp2040|rp2350|raspberry\s*pi)/.test(text)) return 'pico';
+  if (/(atmega|attiny|\bavr\b|328p)/.test(text)) return 'avr';
+  if (/(esp32|esp-idf)/.test(text)) return 'esp32';
+  if (/(esp8266)/.test(text)) return 'arduino';
+  if (/(stm32|stm\d|hal)/.test(text)) return 'stm32';
+  if (/(arduino|uno|nano|platformio)/.test(text)) return 'arduino';
+  return 'generic-c';
+}
+
+/** 从需求里抓芯片 / 开发板型号作为 target（抓不到则“未指定”） */
+export function detectTarget(requirement: string): string {
+  const m = requirement.match(
+    /\b(stm32[a-z0-9]{2,8}|esp32[a-z0-9-]{0,10}|esp8266|atmega\d{2,5}[a-z]{0,2}|attiny\d+|rp2040|rp2350|arduino\s*(?:uno|nano|mega|pro\s*mini)?|nrf52[a-z0-9]*|gd32[a-z0-9]*|ch32[a-z0-9]*|hc32[a-z0-9]*)\b/i,
+  );
+  return m ? m[1].toUpperCase().replace(/\s+/g, ' ') : '未指定';
+}
+
 /** 规则回退：关键词推断平台 + 默认文件清单 */
 export function fallbackPlan(requirement: string, platformHint?: string): ProjectPlan {
-  const text = requirement.toLowerCase();
   let platform: PlatformId = 'generic-c';
   if (platformHint && getPlatform(platformHint)) {
     platform = platformHint as PlatformId;
-  } else if (/(micropython|upy\b)/.test(text)) {
-    platform = 'micropython';
-  } else if (/(zephyr)/.test(text)) {
-    platform = 'zephyr';
-  } else if (/(pico|rp2040|rp2350|raspberry\s*pi)/.test(text)) {
-    platform = 'pico';
-  } else if (/(atmega|attiny|\bavr\b|328p)/.test(text)) {
-    platform = 'avr';
-  } else if (/(esp32|esp-idf)/.test(text)) {
-    platform = 'esp32';
-  } else if (/(esp8266)/.test(text)) {
-    platform = 'arduino';
-  } else if (/(stm32|stm\d|hal)/.test(text)) {
-    platform = 'stm32';
-  } else if (/(arduino|uno|nano|platformio)/.test(text)) {
-    platform = 'arduino';
+  } else {
+    platform = detectPlatform(requirement);
   }
 
   const template = getPlatform(platform)!;

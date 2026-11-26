@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   attachmentFromContent,
@@ -188,13 +191,16 @@ describe('session memory', () => {
   });
 
   it('SessionStore 可保存并读回', () => {
-    const store = new SessionStore();
+    // 用临时目录，避免把测试会话写进仓库的 .embedforge/sessions（会出现在 Web 界面的会话列表里）
+    const dir = mkdtempSync(join(tmpdir(), 'ef-store-'));
+    const store = new SessionStore(dir);
     const s = store.create();
     recordTurn(s, '测试', makePlan(), []);
     store.save(s);
     const loaded = store.load(s.id);
     expect(loaded?.turns).toHaveLength(1);
     expect(store.list()).toContain(s.id);
+    rmSync(dir, { recursive: true, force: true });
   });
 
   it('buildImageParts 只收集图片', () => {
