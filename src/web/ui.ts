@@ -110,6 +110,7 @@ export const UI_HTML = `<!DOCTYPE html>
   .skill-item:hover{background:var(--bg-hover);border-color:var(--border);}
   .skill-item input{margin-top:3px;flex-shrink:0;width:auto;accent-color:var(--accent);}
   .skill-name{color:var(--text);font-weight:600;font-size:11.5px;}
+  .skill-src{margin-left:6px;padding:0 5px;border-radius:6px;font-size:9.5px;color:var(--accent);border:1px solid rgba(34,211,238,.35);}
   .skill-desc{color:var(--muted);font-size:10.5px;line-height:1.4;margin-top:1px;}
   .skills-list.disabled .skill-item{opacity:0.35;pointer-events:none;}
   .no-skills-row{display:flex;align-items:center;gap:8px;margin-top:6px;font-size:11.5px;color:var(--text);cursor:pointer;}
@@ -499,6 +500,7 @@ function loadSkills(){
       label.className = 'skill-item';
       label.innerHTML = '<input type="checkbox" class="skill-cb" value="'+esc(sk.name)+'" checked>'
         + '<div><span class="skill-name">'+esc(sk.name)+'</span>'
+        + (sk.source && sk.source !== 'builtin' ? '<span class="skill-src">'+esc(sk.source === 'project' ? '工程' : '自定义')+'</span>' : '')
         + '<div class="skill-desc">'+esc(sk.description||'')+'</div></div>';
       list.appendChild(label);
     });

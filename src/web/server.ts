@@ -142,7 +142,7 @@ export function startWebServer(
         return;
       }
       if (req.method === 'GET' && url === '/api/skills') {
-        const skills = loadAllSkills().map((s) => ({ name: s.name, description: s.description, triggers: s.triggers }));
+        const skills = loadAllSkills().map((s) => ({ name: s.name, description: s.description, triggers: s.triggers, source: s.source }));
         sendJson(res, 200, { skills });
         return;
       }

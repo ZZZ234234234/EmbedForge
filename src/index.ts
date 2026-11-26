@@ -52,11 +52,21 @@ export {
 } from './core/agent.js';
 export {
   loadAllSkills,
+  loadProjectSkills,
+  projectSkillsDir,
+  mergeSkills,
   matchSkills,
   buildSkillsContext,
+  buildSkillsIndex,
+  searchSkills,
+  skillSections,
   installSkill,
+  removeSkill,
+  saveSkill,
+  checkSkills,
   parseSkill,
   userSkillsDir,
+  skillSourceLabel,
 } from './core/skills.js';
 export { PLATFORM_LIST, PLATFORM_TEMPLATES, getPlatform } from './core/templates.js';
 export {

@@ -23,7 +23,7 @@ EmbedForge 是一个**嵌入式 AI 开发 Agent**：接入任意 OpenAI 兼容�
 
 - **一句话生成工程**：`embedforge generate "STM32F103 读取 DHT11 温湿度，OLED 显示"`
 - **上传附件 + 多模态**：可带入数据手册、已有代码（文本）和原理图、引脚图（图片）；图片按 vision 多模态发送，AI 直接"看懂"接线图
-- **技能知识库（Skills）**：内置 11 个资深工程师领域知识模块（GPIO/时钟、UART、I2C/SPI、DHT11、SSD1306、消抖与中断安全、ADC/PWM、ESP32 WiFi、FreeRTOS、低功耗、代码审查清单），按需求自动匹配注入生成过程；支持 `embedforge skills add` 安装自定义技能（Markdown）
+- **技能知识库（Skills）**：内置 11 个资深工程师领域知识模块（GPIO/时钟、UART、I2C/SPI、DHT11、SSD1306、消抖与中断安全、ADC/PWM、ESP32 WiFi、FreeRTOS、低功耗、代码审查清单），生成时按需求自动匹配注入；Agent 模式下模型可自行 `list_skills` / `read_skill` 按需检索读取，并能用 `save_skill` 把本轮踩过的坑沉淀为工程技能（`<工程>/.embedforge/skills`，下次自动加载）；支持 `embedforge skills add/remove/check` 管理自定义技能
 - **Agent 文件工具模式**：`embedforge agent` 让 AI 以工具调用方式直接浏览/读取/修改已有工程目录（list_files / read_file / write_file，可选 `--allow-shell` 编译验证），适合在现有项目上迭代
 - **资深工程师代码审查**：生成后自动按"编译性 → 硬件正确性 → 中断安全 → 鲁棒性 → 工程规范"五维审查，发现问题自动回写修复，审查记录写入工程 README（`--no-review` 可关闭）
 - **上下文记忆**：会话本地持久化，可在同一工程上多轮迭代（先建工程，再说"把 LED 改成 PWM 呼吸灯"），自动保持工程名、平台与引脚一致
@@ -91,13 +91,19 @@ node dist/cli/index.js agent "阅读这个工程，把 LED 改成 PWM 呼吸灯"
 node dist/cli/index.js agent "给工程加按键长按功能并编译验证" --dir . --allow-shell
 ```
 
+Agent 模式下模型除了文件工具，还有三个技能工具：`list_skills`（检索技能库）、`read_skill`（按需读取某个技能，可只读某一节）、`save_skill`（把本轮发现的可复用经验写成工程技能，写入 `<工程>/.embedforge/skills/`，不能覆盖内置技能）。与需求直接相关的技能仍会整段预加载，其余技能只给索引，由模型按需读取——避免把 11 个技能全塞进上下文。
+
 ### 技能知识库（Skills）
 
 ```bash
-node dist/cli/index.js skills list          # 查看内置 + 用户技能
+node dist/cli/index.js skills list          # 查看内置 + 用户 + 工程技能
 node dist/cli/index.js skills show dht11    # 查看技能内容
 node dist/cli/index.js skills add ./my-skill.md   # 安装自定义技能（Markdown + front-matter）
+node dist/cli/index.js skills remove my-skill     # 删除用户技能
+node dist/cli/index.js skills check        # 体检：覆盖关系、缺描述/触发词、正文过短或过大
 ```
+
+技能优先级：工程本地（`<工程>/.embedforge/skills`）> 用户全局（`~/.embedforge/skills`）> 内置，同名高优先级覆盖。
 
 生成时按需求关键词自动匹配注入，也可强制指定：
 
@@ -256,7 +262,7 @@ my-project/
 
 - [x] 8 大平台模板：STM32 / ESP32 / Arduino / Pico / AVR / MicroPython / Zephyr / 通用 C
 - [x] 附件上传（文本/代码 + 原理图图片多模态）与本地会话记忆、多轮迭代、长上下文动态装载
-- [x] 技能知识库（11 个内置专家技能 + 用户自定义 Markdown 技能，自动匹配注入）
+- [x] 技能知识库（11 个内置专家技能 + 用户自定义 Markdown 技能，自动匹配注入；Agent 可检索/按需读取/沉淀技能）
 - [x] Agent 文件工具模式（`embedforge agent`：浏览/读取/修改已有工程，可选 shell 编译验证）
 - [x] 资深工程师代码审查（生成后自动审查并修复，记录写入工程 README）
 - [x] STM32 构建系统切换：Makefile / CMake / Keil MDK / PlatformIO

@@ -4,7 +4,20 @@ import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import type { ChatMessage, LlmClient, ToolDefinition } from './llm.js';
 import type { AgentRunResult, AgentStep } from './types.js';
-import { buildSkillsContext, matchSkills, type Skill } from './skills.js';
+import {
+  buildSkillsContext,
+  buildSkillsIndex,
+  loadProjectSkills,
+  matchSkills,
+  mergeSkills,
+  projectSkillsDir,
+  renderSkill,
+  saveSkill,
+  searchSkills,
+  skillSourceLabel,
+  validateSkillName,
+  type Skill,
+} from './skills.js';
 
 const execAsync = promisify(exec);
 
@@ -25,6 +38,8 @@ const MAX_LIST_ENTRIES = 400;
 /** 工具输出的兜底上限（无法估算上下文预算时使用） */
 const MAX_TOOL_OUTPUT = 16 * 1024;
 const DEFAULT_MAX_STEPS = 24;
+/** 由 SkillTools 处理的工具名 */
+const SKILL_TOOL_NAMES = new Set(['list_skills', 'read_skill', 'save_skill']);
 /** 单个工具输出可占上下文的比例 */
 const TOOL_OUTPUT_BUDGET_RATIO = 0.06;
 
@@ -84,6 +99,11 @@ export class ProjectTools {
   }
 
   private record(tool: string, args: string, ok: boolean, summary: string): void {
+    this.recordStep(tool, args, ok, summary);
+  }
+
+  /** 记录一步工具调用（供技能工具等外部调用方共用同一份日志） */
+  recordStep(tool: string, args: string, ok: boolean, summary: string): void {
     this.steps.push({ tool, args: args.slice(0, 200), ok, summary: summary.slice(0, 400) });
   }
 
@@ -196,6 +216,111 @@ export class ProjectTools {
   }
 }
 
+/**
+ * Agent 的技能工具集：让模型自己检索、按需读取知识模块，并把可复用经验沉淀为技能。
+ * 技能文件只写入工程内的 .embedforge/skills/，不触碰用户全局技能目录，也不允许覆盖内置技能。
+ */
+export class SkillTools {
+  /** 本次被读取（或预加载）过的技能名 */
+  readonly used: string[] = [];
+  /** 本次新写入的技能名 */
+  readonly saved: string[] = [];
+
+  constructor(
+    /** 当前可用技能（调用方已合并好优先级） */
+    private skills: Skill[],
+    /** 工程根目录：沉淀技能写到 <projectDir>/.embedforge/skills */
+    private readonly projectDir: string,
+    /** 步骤记录回调（与文件工具共用一份日志） */
+    private readonly record: (tool: string, args: string, ok: boolean, summary: string) => void,
+  ) {}
+
+  private find(name: string): Skill | undefined {
+    const key = name.trim().toLowerCase();
+    return this.skills.find((s) => s.name.toLowerCase() === key);
+  }
+
+  /** 记录某个技能已被加载（预加载或 read_skill） */
+  markUsed(skill: Skill): void {
+    if (!this.used.includes(skill.name)) this.used.push(skill.name);
+  }
+
+  /** 工具执行入口；返回给模型的结果文本 */
+  execute(name: string, argsJson: string, outputLimit: number): string {
+    let out: string;
+    let ok = true;
+    const args = (() => {
+      try {
+        return argsJson ? (JSON.parse(argsJson) as Record<string, unknown>) : {};
+      } catch {
+        return {};
+      }
+    })();
+    try {
+      switch (name) {
+        case 'list_skills':
+          out = this.list(String(args.query ?? ''));
+          break;
+        case 'read_skill':
+          out = this.read(String(args.name ?? ''), args.section ? String(args.section) : undefined);
+          break;
+        case 'save_skill':
+          out = this.save(args);
+          break;
+        default:
+          out = `未知工具: ${name}`;
+      }
+    } catch (err) {
+      ok = false;
+      out = `ERROR: ${(err as Error).message}`;
+    }
+    this.record(name, argsJson.slice(0, 200), ok, out.slice(0, 400));
+    return out.slice(0, outputLimit);
+  }
+
+  private list(query: string): string {
+    const hits = searchSkills(this.skills, query);
+    if (!hits.length) return `没有匹配「${query}」的技能。`;
+    const lines = hits.map(
+      (s) => `- ${s.name}［${skillSourceLabel(s.source)}］${s.description || '(无描述)'}（触发：${s.triggers.join(', ')}；${s.content.length} 字）`,
+    );
+    return `共 ${hits.length} 个技能：\n${lines.join('\n')}`;
+  }
+
+  private read(name: string, section?: string): string {
+    const skill = this.find(name);
+    if (!skill) {
+      const near = searchSkills(this.skills, name, 3).map((s) => s.name);
+      return `ERROR: 未找到技能「${name}」${near.length ? `，你是不是想找：${near.join(', ')}` : '，用 list_skills 查看可用技能'}`;
+    }
+    this.markUsed(skill);
+    return renderSkill(skill, section);
+  }
+
+  private save(args: Record<string, unknown>): string {
+    const name = String(args.name ?? '');
+    const err = validateSkillName(name);
+    if (err) throw new AgentError(err);
+    const existing = this.find(name);
+    if (existing?.source === 'builtin') {
+      throw new AgentError(`「${name}」是内置技能，不允许覆盖；请换一个名字`);
+    }
+    const triggers = Array.isArray(args.triggers)
+      ? args.triggers.map((t) => String(t))
+      : args.triggers ? String(args.triggers).split(/[,，;；]/) : undefined;
+    const { filePath, overwritten } = saveSkill(
+      { name, description: String(args.description ?? ''), triggers, content: String(args.content ?? '') },
+      projectSkillsDir(this.projectDir),
+    );
+    const fresh = loadProjectSkills(this.projectDir).find((s) => s.name === name);
+    if (!fresh) throw new AgentError(`技能「${name}」写入后无法读取，请检查内容格式`);
+    this.skills = mergeSkills([[fresh], this.skills]);
+    this.markUsed(fresh);
+    if (!this.saved.includes(name)) this.saved.push(name);
+    return `已${overwritten ? '更新' : '保存'}技能「${name}」→ ${filePath}\n之后 generate / agent 在本工程内都会自动加载它（embedforge skills add <文件> 可提升为全局技能）`;
+  }
+}
+
 const TOOL_DEFS: ToolDefinition[] = [
   {
     type: 'function',
@@ -253,9 +378,54 @@ const TOOL_DEFS: ToolDefinition[] = [
       },
     },
   },
+  {
+    type: 'function',
+    function: {
+      name: 'list_skills',
+      description: '按关键词检索技能库（嵌入式领域知识模块：外设驱动、时序、协议、审查清单等）。不传 query 则列出全部。系统提示的「技能库索引」里没有你需要的知识时用它找。',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: '检索词，如 "i2c"、"低功耗"、"oled"；可为空' },
+        },
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'read_skill',
+      description: '读取一个技能的正文（其中的时序参数、电气约束与代码规范必须遵循）。内容较长时可只读某一节。同一个技能只读一次，不要重复读取。',
+      parameters: {
+        type: 'object',
+        properties: {
+          name: { type: 'string', description: '技能名，如 sensor-dht11' },
+          section: { type: 'string', description: '可选：只读该二级标题（## ）对应的章节，如 "关键时序"' },
+        },
+        required: ['name'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'save_skill',
+      description: '把一条可复用的经验沉淀为技能（写入当前工程的 .embedforge/skills，随工程走）。只在用户要求、或本轮发现了非显然且以后还会用到的经验（器件时序坑、编译/链接坑、平台配置）时调用；不要把一次性改动或常识写成技能。不能覆盖内置技能。',
+      parameters: {
+        type: 'object',
+        properties: {
+          name: { type: 'string', description: '技能名：小写字母/数字/连字符，如 stm32f103-i2c-notes' },
+          description: { type: 'string', description: '一句话说明这个技能解决什么问题' },
+          triggers: { type: 'array', items: { type: 'string' }, description: '触发关键词列表（用于自动匹配），如 ["i2c", "stm32f103"]' },
+          content: { type: 'string', description: '技能正文（Markdown，含要点、参数、示例代码片段）' },
+        },
+        required: ['name', 'description', 'triggers', 'content'],
+      },
+    },
+  },
 ];
 
-function buildAgentSystemPrompt(projectDir: string, skillsContext: string, allowShell: boolean): string {
+function buildAgentSystemPrompt(projectDir: string, skillsContext: string, skillsIndex: string, allowShell: boolean): string {
   return `你是一名资深嵌入式软件工程师（10 年以上 ARM/MCU 开发经验），正在一个真实的工程目录里工作，工程根目录：${projectDir}
 
 你可以调用工具来浏览工程、读取源码、修改文件${allowShell ? '、运行编译命令' : ''}。所有文件操作都被限制在工程目录内。
@@ -266,7 +436,8 @@ function buildAgentSystemPrompt(projectDir: string, skillsContext: string, allow
 3. 遵循工程既有代码风格与分层；头文件接口同步更新；交叉引用（main.c 调用的驱动函数）保持一致。
 4. 代码要生产级质量：返回值检查、超时、消抖、volatile/ISR 安全、无魔数。
 5. 一步一步来：每次只做一小步，看到工具结果再决定下一步。不要在一次回复里重复调用同一工具读同一文件。
-6. 完成后，用简洁的中文总结：改了哪些文件、每个文件改了什么、如何验证（编译/烧录/测试步骤）${allowShell ? '' : '。你无法运行编译命令，请在总结中给出验证命令让用户执行'}。${skillsContext}`;
+6. 完成后，用简洁的中文总结：改了哪些文件、每个文件改了什么、如何验证（编译/烧录/测试步骤）${allowShell ? '' : '。你无法运行编译命令，请在总结中给出验证命令让用户执行'}。
+7. 你有一个专家技能库：涉及外设时序、协议、电源、RTOS 等领域问题时，先 read_skill 读取对应技能再动手，技能中的参数与约束优先于你的默认假设；索引里没有的可用 list_skills 检索。${skillsContext}${skillsIndex}`;
 }
 
 /** Agent 循环选项 */
@@ -298,11 +469,22 @@ export async function runAgentTask(
   );
   const tools = new ProjectTools(projectDir, opts.allowShell ?? false, toolLimit);
 
-  const matched: Skill[] = matchSkills(task, opts.skills ?? [], { forceSkills: opts.forceSkills });
-  const skillsContext = buildSkillsContext(matched);
+  // 技能来源：工程本地（Agent 沉淀的）优先，其次调用方传入的全局技能（用户 > 内置）
+  const allSkills = mergeSkills([loadProjectSkills(projectDir), opts.skills ?? []]);
+  const skillTools = new SkillTools(allSkills, projectDir, (t, a, ok, s) => tools.recordStep(t, a, ok, s));
 
-  const system = buildAgentSystemPrompt(resolve(projectDir), skillsContext, opts.allowShell ?? false)
-    + (opts.memoryBrief ?? '');
+  // 与需求直接相关的技能仍然整段预加载（弱模型也能拿到知识）；其余技能只给索引，由 Agent 按需读取
+  const matched: Skill[] = matchSkills(task, allSkills, { forceSkills: opts.forceSkills });
+  for (const s of matched) skillTools.markUsed(s);
+  const skillsContext = buildSkillsContext(matched);
+  const skillsIndex = buildSkillsIndex(allSkills, { exclude: matched.map((s) => s.name) });
+
+  const system = buildAgentSystemPrompt(
+    resolve(projectDir),
+    skillsContext,
+    skillsIndex,
+    opts.allowShell ?? false,
+  ) + (opts.memoryBrief ?? '');
   const messages: ChatMessage[] = [
     { role: 'system', content: system },
     { role: 'user', content: task },
@@ -346,6 +528,8 @@ export async function runAgentTask(
         } else {
           result = await tools.executeShell(cmd);
         }
+      } else if (SKILL_TOOL_NAMES.has(tc.function.name)) {
+        result = skillTools.execute(tc.function.name, tc.function.arguments, toolLimit);
       } else {
         result = tools.execute(tc.function.name, tc.function.arguments);
       }
@@ -367,6 +551,10 @@ export async function runAgentTask(
     report,
     steps: tools.getStepLog(),
     filesChanged: tools.filesChanged,
+    /** 本次读取/预加载过的技能名 */
+    skillsUsed: [...skillTools.used],
+    /** 本次沉淀为新技能的名称 */
+    skillsSaved: [...skillTools.saved],
     elapsedMs: Date.now() - started,
     truncated,
   };

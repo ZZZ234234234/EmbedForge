@@ -182,6 +182,10 @@ export interface AgentRunResult {
   elapsedMs: number;
   /** 是否因达到最大步数而中止 */
   truncated: boolean;
+  /** 本次读取/预加载过的技能名 */
+  skillsUsed: string[];
+  /** 本次沉淀为新技能的名称（写入工程内 .embedforge/skills） */
+  skillsSaved: string[];
 }
 
 /* ================= 代码审查 ================= */

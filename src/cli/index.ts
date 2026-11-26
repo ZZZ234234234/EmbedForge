@@ -7,6 +7,10 @@ import {
   loadAttachmentFromPath,
   loadAllSkills,
   installSkill,
+  removeSkill,
+  checkSkills,
+  projectSkillsDir,
+  skillSourceLabel,
   userSkillsDir,
   openFolder,
 } from '../index.js';
@@ -127,6 +131,10 @@ program
         for (const f of result.filesChanged) console.log(`    - ${f}`);
       }
       console.log(`\n${result.report}`);
+      if (result.skillsUsed.length) console.log(`\n  使用技能：${result.skillsUsed.join(', ')}`);
+      if (result.skillsSaved.length) {
+        console.log(`  沉淀技能：${result.skillsSaved.join(', ')}（已写入 ${projectSkillsDir(opts.dir as string)}，本工程内 generate/agent 会自动加载）`);
+      }
       if (result.truncated) {
         console.log('\n⚠ 已达最大步数，任务未完全结束，可再次运行继续。');
         process.exitCode = 2;
@@ -139,7 +147,16 @@ program
 
 const skillsCmd = program
   .command('skills')
-  .description('管理技能知识库（内置专家知识 + 用户自定义技能）');
+  .description('管理技能知识库（内置专家知识 + 用户自定义技能 + Agent 在工程内沉淀的技能）');
+
+function printSkillList(skills: ReturnType<typeof loadAllSkills>): void {
+  const count = (src: string) => skills.filter((s) => s.source === src).length;
+  console.log(`共 ${skills.length} 个技能（内置 ${count('builtin')} / 用户 ${count('user')} / 工程 ${count('project')}）：\n`);
+  for (const s of skills) {
+    console.log(`  ${s.name.padEnd(26)} [${skillSourceLabel(s.source)}] ${s.description}`);
+    console.log(`  ${''.padEnd(26)}   触发词：${s.triggers.join(', ')}`);
+  }
+}
 
 skillsCmd
   .command('list')
@@ -151,12 +168,9 @@ skillsCmd
       console.log('暂无技能。');
       return;
     }
-    console.log(`共 ${skills.length} 个技能（内置 ${skills.filter((s) => s.source === 'builtin').length} / 用户 ${skills.filter((s) => s.source === 'user').length}）：\n`);
-    for (const s of skills) {
-      console.log(`  ${s.name.padEnd(26)} [${s.source === 'user' ? '用户' : '内置'}] ${s.description}`);
-      console.log(`  ${''.padEnd(26)}   触发词：${s.triggers.join(', ')}`);
-    }
+    printSkillList(skills);
     console.log(`\n用户技能目录：${userSkillsDir()}（放入 .md 文件即可，用 skills add 安装）`);
+    console.log(`工程技能目录：${projectSkillsDir(process.cwd())}（Agent 在本工程内沉淀的技能，随工程走）`);
   });
 
 skillsCmd
@@ -170,7 +184,7 @@ skillsCmd
       process.exitCode = 1;
       return;
     }
-    console.log(`# ${skill.name}  [${skill.source === 'user' ? '用户' : '内置'}]`);
+    console.log(`# ${skill.name}  [${skillSourceLabel(skill.source)}]`);
     console.log(`${skill.description}\n触发词：${skill.triggers.join(', ')}\n`);
     console.log(skill.content);
   });
@@ -187,6 +201,44 @@ skillsCmd
       console.error(`✖ ${(err as Error).message}`);
       process.exitCode = 1;
     }
+  });
+
+skillsCmd
+  .command('remove')
+  .alias('rm')
+  .description('删除一个用户自定义技能（内置技能不可删）')
+  .argument('<name>', '技能名')
+  .action((name: string) => {
+    try {
+      if (removeSkill(name)) {
+        console.log(`✔ 已删除用户技能：${name}`);
+      } else {
+        console.error(`✖ 用户技能目录里没有「${name}」（内置技能不可删除；工程技能直接删 <工程>/.embedforge/skills/ 下的文件）`);
+        process.exitCode = 1;
+      }
+    } catch (err) {
+      console.error(`✖ ${(err as Error).message}`);
+      process.exitCode = 1;
+    }
+  });
+
+skillsCmd
+  .command('check')
+  .description('体检技能库：覆盖关系、缺描述/触发词、正文过短或过大')
+  .action(() => {
+    const skills = loadAllSkills();
+    const issues = checkSkills(skills);
+    const errors = issues.filter((i) => i.level === 'error').length;
+    const warns = issues.filter((i) => i.level === 'warn').length;
+    console.log(`已检查 ${skills.length} 个技能：${errors} 个错误，${warns} 个警告，${issues.length - errors - warns} 条提示。\n`);
+    if (!issues.length) {
+      console.log('✔ 未发现问题。');
+      return;
+    }
+    for (const i of issues) {
+      console.log(`  [${i.level === 'error' ? '错误' : i.level === 'warn' ? '警告' : '提示'}] ${i.name}（${skillSourceLabel(i.source)}）：${i.message}`);
+    }
+    if (errors) process.exitCode = 1;
   });
 
 program
