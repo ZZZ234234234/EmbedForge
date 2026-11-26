@@ -34,9 +34,11 @@ EmbedForge 是一个**嵌入式 AI 开发 Agent**：接入任意 OpenAI 兼容�
 - **双入口**：命令行 CLI + 本地 Web 界面（`embedforge web`）
 - **OpenAI 兼容**：任意 `baseURL` + `model` + `apiKey` 即可接入
 - **实时进度（SSE）**：Web 界面生成时逐阶段显示「规划 → 逐文件生成 → 审查 → 编译 → 修复」实时进度，不再白屏等待 1~3 分钟；CLI 用 `--progress` 同步回显
+- **随时可停 + 自动重试**：Web 生成中可点「停止」或直接关页面，后台立即取消本轮、不再继续请求模型；LLM 请求遇到 429 / 5xx / 网络抖动 / 超时自动退避重试（默认 2 次），一次抖动不再让几分钟的生成整体失败
 - **编译验证**：`--verify` 在写出工程后自动调用本地工具链真实编译一次，把结论与错误行写进工程 README；工具链缺失时明确跳过，不误判为代码问题
 - **编译失败自动修复闭环**：`--verify` 编译失败时自动解析报错文件 → 把错误与源码交给 LLM 修复 → 写盘 → 重新编译，最多 `--max-fix-rounds`（默认 2）轮；只允许修改应用层文件，HAL/CMSIS/启动文件/链接脚本/构建脚本一律不动，每轮改动记录写进 README
 - **长上下文会话**：会话记忆按模型上下文窗口（默认 128k，可 `--context-tokens` 调到 1M）动态装载，不再固定 10 轮；同时保留最近一次源码快照供迭代参照
+- **会话绑定工程目录**：续接会话且未指定 `--out` 时自动写回该会话上次的工程目录，多轮迭代始终落在同一工程；Web 端每个会话独立目录，多个工程互不覆盖
 - **CI 真实出固件**：每次推送都在 GitHub Actions 里用 `arm-none-eabi-gcc` 把离线骨架工程编译成 `.elf/.bin`，模板可编译性不靠口说
 
 ## 🚀 快速开始
@@ -112,6 +114,8 @@ node dist/cli/index.js web --port 7788
 
 界面是「文章流」式的对话：每一轮生成渲染为一张文章卡——顶部是作者栏（EmbedForge Agent · 第几轮 · 状态 · 时间），正文是规划摘要，下方是目录式的步骤条（规划 / 生成 / 编译验证 / 自动修复，点开看明细）。生成过程中卡片内通过 SSE 实时逐行推进：正在规划哪个工程、正在写哪个文件、审查发现了几个问题、编译是否通过、第几轮自动修复——而不是提交后对着空白页面等。左侧是本地会话与工程文件树（点文件即打开代码预览），右侧配置模型 / 附件 / 技能，底部是终端日志。没有 API Key 时勾选「离线骨架模式」即可走通完整流程。
 
+生成中按钮会变成「停止」：点一下（或直接关掉页面）后台立即取消本轮，未开始的文件不再生成、不再继续请求模型。**每个会话对应一个独立的工程目录**（`generated/<需求关键词>-<时间戳>`，目录名只用 ASCII），续接会话迭代时写回同一目录，多个工程不会互相覆盖；「生成完成后打开工程目录」可在配置里关掉。历史会话悬停可删除（只删对话记忆，不动已生成的工程）。
+
 ### 编译验证与失败自动修复（v0.10.0）
 
 ```bash
@@ -176,15 +180,17 @@ embedforge generate "按这份数据手册和原理图生成驱动" \
 每次生成会返回一个**会话 id**，用 `--session` 续接即可让 AI 记住之前的需求、工程结构和引脚约定：
 
 ```bash
-# 第一轮，返回会话 id：s-xxxx
+# 第一轮，返回会话 id：s-xxxx（工程写到 ./generated 或 --out 指定目录）
 embedforge generate "STM32 点灯" --session ""
-# 第二轮：在原工程基础上迭代
+# 第二轮：在原工程基础上迭代——不带 --out 也会自动写回第一轮的工程目录
 embedforge generate "再加一个按键中断控制亮度" --session s-xxxx
-# 查看本地所有会话
+# 查看本地所有会话（含各自的工程目录）
 embedforge sessions
+# 删除某个会话（只删对话记忆，工程文件不动）
+embedforge sessions --delete s-xxxx
 ```
 
-会话保存在本地 `.embedforge/sessions/`（默认保留最近 10 轮），不上传云端。
+会话保存在本地 `.embedforge/sessions/`，不上传云端；历史轮次全量保留，按模型上下文预算装载进提示词。
 
 ### Web 界面上传
 
@@ -288,9 +294,10 @@ my-project/
 - Built-in platform templates: STM32 (HAL + GCC), ESP32 (ESP-IDF), Arduino (PlatformIO), Raspberry Pi Pico (Pico SDK), AVR (avr-gcc), MicroPython, Zephyr RTOS, generic bare-metal C
 - Local-first: works with Ollama, data stays on your machine
 - Attachments: feed in datasheets / existing code (text) and schematics / pinout images (vision multimodal)
-- Session memory: iterate on the same project across turns (`--session <id>`), kept locally
+- Session memory: iterate on the same project across turns (`--session <id>`), kept locally; follow-up turns are written back into the session's own project folder
 - Offline skeleton mode: no API key needed to scaffold a project (STM32 skeleton ships a compilable default `app.c`/`app.h`)
-- CLI + local Web UI (`embedforge web`) with real-time SSE progress (plan → generate → review → build → fix)
+- CLI + local Web UI (`embedforge web`) with real-time SSE progress (plan → generate → review → build → fix); a run can be stopped mid-way (backend LLM calls are cancelled), and each session gets its own output folder
+- Resilient LLM calls: 429 / 5xx / network errors / timeouts are retried with exponential back-off by default
 - Any OpenAI-compatible endpoint (`--base-url` / `--model` / `--api-key` or `EMBEDFORGE_API_KEY`)
 - `--verify`: real local cross-compile after writing; on failure it parses the compiler errors, asks the LLM to fix only application-layer files, rebuilds (up to 2 rounds), and records everything in the project README
 - CI builds a real `.elf/.bin` from the skeleton with `arm-none-eabi-gcc` on every push

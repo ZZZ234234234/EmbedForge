@@ -142,6 +142,46 @@ describe('runEmbedForge · 离线骨架模式', () => {
     });
     expect(plan.platform).toBe('arduino');
   });
+
+  it('会话记住输出目录：续接会话且未指定 outDir 时写回同一工程，而不是落到默认 ./generated', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'ef-sess-'));
+    dirs.push(root);
+    const storeDir = join(root, '.sessions');
+    const projA = join(root, 'project-a');
+    const r1 = await runEmbedForge('STM32F103C8T6 心跳灯', llm, {
+      skeletonOnly: true, noSkills: true, outDir: projA, sessionStoreDir: storeDir,
+    });
+    expect(r1.session.outDir).toBe(projA);
+
+    // 第二轮：只带 sessionId，不带 outDir → 应沿用第一轮目录，且不新建默认目录
+    const r2 = await runEmbedForge('改成 1s 翻转', llm, {
+      skeletonOnly: true, noSkills: true, sessionId: r1.session.id, sessionStoreDir: storeDir,
+    });
+    expect(r2.session.id).toBe(r1.session.id);
+    expect(r2.session.turns).toHaveLength(2);
+    expect(r2.outDir).toBe(projA);
+    expect(existsSync(join(projA, 'Core/Src/main.c'))).toBe(true);
+
+    // 显式指定 outDir 时仍以显式值为准
+    const projB = join(root, 'project-b');
+    const r3 = await runEmbedForge('换个目录', llm, {
+      skeletonOnly: true, noSkills: true, sessionId: r1.session.id, sessionStoreDir: storeDir, outDir: projB,
+    });
+    expect(r3.outDir).toBe(projB);
+    expect(existsSync(join(projB, 'Makefile'))).toBe(true);
+  });
+
+  it('取消信号已触发时本轮直接以「生成已取消」失败，不写工程、不记轮次', async () => {
+    const outDir = mkdtempSync(join(tmpdir(), 'ef-abort-'));
+    dirs.push(outDir);
+    const ac = new AbortController();
+    ac.abort();
+    await expect(runEmbedForge('STM32F103C8T6 心跳灯', llm, {
+      skeletonOnly: true, noSkills: true, outDir, sessionStoreDir: join(outDir, '.sessions'), signal: ac.signal,
+    })).rejects.toThrow(/已取消/);
+    expect(existsSync(join(outDir, 'Makefile'))).toBe(false);
+    expect(readdirSync(join(outDir, '.sessions'))).toHaveLength(0);
+  });
 });
 
 describe('platform list', () => {

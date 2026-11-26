@@ -100,6 +100,8 @@ export interface GenerateOptions {
   maxFixRounds?: number;
   /** 各阶段进度回调（Web 端经 SSE 推送，CLI 端可选回显） */
   onProgress?: ProgressHandler;
+  /** 取消信号：abort 后不再发起 LLM 请求、未开始的文件不再排队，本轮以「生成已取消」结束 */
+  signal?: AbortSignal;
 }
 
 export interface RunResult {
@@ -135,6 +137,7 @@ export async function runEmbedForge(
     }
   };
   const client = new LlmClient(llm);
+  if (opts.signal) client.signal = opts.signal;
   const attachments = opts.attachments ?? [];
   const noSkills = !!opts.noSkills;
   const skillWhitelist = opts.skills ?? [];
@@ -242,7 +245,8 @@ export async function runEmbedForge(
     });
   }
 
-  const outDir = resolve(opts.outDir ?? DEFAULT_OUT_DIR);
+  // 输出目录：显式 --out > 续接会话记录的目录（多轮迭代写回同一工程）> 默认 ./generated
+  const outDir = resolve(opts.outDir ?? session.outDir ?? DEFAULT_OUT_DIR);
 
   // 先写盘（编译验证需要真实文件），验证结果之后回填进 README
   emit({ stage: 'writing', status: 'start', label: '写入工程', detail: outDir });
@@ -269,6 +273,8 @@ export async function runEmbedForge(
   // 快照预算：占上下文的一小部分，避免把整个工程塞进每轮请求
   recordCodeSnapshot(session, generated.files, Math.floor(contextTokens * 0.12) * 3);
   if (verify) session.lastVerify = verify;
+  // 记绝对路径：Web/CLI 续接会话时工作目录可能不同，相对路径会写错位置
+  session.outDir = outDir;
   session = store.save(session);
 
   const failedFiles = generated.files.filter((f) => f.status === 'error');

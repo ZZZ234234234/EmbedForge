@@ -30,6 +30,10 @@ export interface LlmConfig {
   timeoutMs?: number;
   /** 模型上下文窗口（token），决定会话记忆能带多少历史；默认 128000 */
   contextTokens?: number;
+  /** 瞬时错误（429 / 5xx / 网络 / 超时）自动重试次数，默认 2；0 关闭 */
+  maxRetries?: number;
+  /** 重试退避基数（毫秒），默认 800，按 2 的幂递增；测试可调小 */
+  retryDelayMs?: number;
 }
 
 /** 需求解析结果（LLM 输出的结构化工程规划） */
@@ -152,6 +156,8 @@ export interface SessionMemory {
   lastVerify?: VerifyResult;
   /** 该会话使用的上下文预算（token），null 表示用默认值 */
   contextTokens?: number;
+  /** 本会话工程的输出目录（绝对路径）；续接会话且未显式指定 --out 时沿用，避免多轮写到不同目录 */
+  outDir?: string;
 }
 
 /* ================= Agent（工具调用循环） ================= */

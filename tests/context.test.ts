@@ -1,6 +1,6 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   attachmentFromContent,
@@ -201,6 +201,32 @@ describe('session memory', () => {
     expect(loaded?.turns).toHaveLength(1);
     expect(store.list()).toContain(s.id);
     rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('SessionStore.delete 删除会话文件；不存在 / 非法 id 返回 false', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ef-store-'));
+    const store = new SessionStore(dir);
+    const s = store.create();
+    store.save(s);
+    expect(store.delete(s.id)).toBe(true);
+    expect(store.load(s.id)).toBeNull();
+    expect(store.delete(s.id)).toBe(false);
+    expect(store.delete('../../etc/passwd')).toBe(false);
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('SessionStore.load 拒绝带路径穿越的 id（Web 接口把 URL 参数直接当 id 用）', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ef-store-'));
+    // 在存储目录之外放一个文件，确认用 ../ 读不到
+    const outside = join(dir, '..', `outside-${Date.now().toString(36)}.json`);
+    writeFileSync(outside, '{"id":"x"}', 'utf8');
+    const store = new SessionStore(dir);
+    expect(store.load(`../${basename(outside, '.json')}`)).toBeNull();
+    expect(store.load('..\\..\\secret')).toBeNull();
+    expect(store.load('a')).toBeNull(); // 过短
+    expect(SessionStore.isValidId('s-abc123-x')).toBe(true);
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(outside, { force: true });
   });
 
   it('buildImageParts 只收集图片', () => {

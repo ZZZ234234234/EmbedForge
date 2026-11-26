@@ -66,10 +66,14 @@ export const UI_HTML = `<!DOCTYPE html>
   .proj-block-body{padding:2px 8px 10px;}
   .proj-block.collapsed .proj-block-body{display:none;}
 
-  .sess-item{padding:7px 10px;border-radius:8px;cursor:pointer;font-size:12px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;line-height:1.5;border:1px solid transparent;transition:all .15s ease;}
+  .sess-item{position:relative;padding:7px 30px 7px 10px;border-radius:8px;cursor:pointer;font-size:12px;color:var(--muted);white-space:nowrap;line-height:1.5;border:1px solid transparent;transition:all .15s ease;}
   .sess-item:hover{background:var(--bg-hover);color:var(--text);}
   .sess-item.active{background:rgba(34,211,238,0.08);border-color:rgba(34,211,238,0.3);color:var(--text);}
-  .sess-item .meta{font-size:10px;color:var(--muted);display:block;font-family:var(--mono);}
+  .sess-item .meta{font-size:10px;color:var(--muted);display:block;font-family:var(--mono);overflow:hidden;text-overflow:ellipsis;}
+  .sess-title{display:block;overflow:hidden;text-overflow:ellipsis;}
+  .sess-del{position:absolute;right:7px;top:50%;transform:translateY(-50%);width:18px;height:18px;padding:0;border-radius:6px;border:1px solid transparent;background:transparent;color:var(--muted);font-size:15px;line-height:16px;text-align:center;cursor:pointer;opacity:0;transition:all .15s ease;}
+  .sess-item:hover .sess-del{opacity:1;}
+  .sess-del:hover{background:rgba(243,139,168,0.15);border-color:rgba(243,139,168,0.4);color:var(--red);}
 
   .tree-empty{padding:14px 12px;color:var(--muted);font-size:11.5px;line-height:1.6;}
   .dir-node{padding:10px 14px 2px;font-size:10.5px;color:var(--muted);font-weight:700;letter-spacing:0.08em;text-transform:uppercase;display:flex;align-items:center;gap:6px;}
@@ -188,6 +192,7 @@ export const UI_HTML = `<!DOCTYPE html>
   .send-btn{background:linear-gradient(135deg,var(--accent),var(--accent2));color:#05070d;border:none;padding:10px 22px;border-radius:12px;cursor:pointer;font-size:13.5px;font-weight:700;flex-shrink:0;box-shadow:0 8px 24px -8px rgba(34,211,238,0.6);transition:all .15s ease;}
   .send-btn:hover{filter:brightness(1.1);transform:translateY(-1px);}
   .send-btn:disabled{opacity:0.5;cursor:not-allowed;transform:none;filter:none;}
+  .send-btn.stop{background:linear-gradient(135deg,#f97171,#e11d74);color:#fff;box-shadow:0 8px 24px -8px rgba(243,139,168,0.7);}
   .input-hint{font-size:11px;color:var(--muted);margin-top:8px;padding:0 10px;}
 
   /* ===== 代码预览面板 ===== */
@@ -371,6 +376,7 @@ export const UI_HTML = `<!DOCTYPE html>
       </select>
       <label class="no-skills-row"><input type="checkbox" id="verifyChk"> 生成后编译验证（需本地工具链）</label>
       <label class="no-skills-row"><input type="checkbox" id="skeletonChk"> 离线骨架模式（不调模型，无需 API Key，仅生成平台骨架）</label>
+      <label class="no-skills-row"><input type="checkbox" id="openChk" checked> 生成完成后打开工程目录（每个会话一个独立目录，续接会话写回同一工程）</label>
       <label>构建系统（STM32 支持四种）</label>
       <select id="buildSystem">
         <option value="make">Makefile (arm-none-eabi-gcc)</option>
@@ -417,6 +423,7 @@ var state = {
   selected: -1,
   attachments: [],
   sending: false,
+  abort: null,       // 当前生成的 AbortController；点「停止」时 abort
   openTabs: [],      // 已打开的文件路径
   activeTab: null,   // 当前激活的文件路径
 };
@@ -609,13 +616,21 @@ function loadSessions(retry){
         var turns = (s.turns === undefined) ? '' : s.turns + ' 轮';
         var last = s.lastRequirement || s.id;
         var proj = s.projectName ? esc(s.projectName) + ' · ' : '';
-        html += '<div class="sess-item'+active+'" data-sid="'+esc(s.id)+'" title="'+esc(proj + last)+'">'
-          + esc(last.length > 26 ? last.slice(0,26) + '…' : last)
-          + '<span class="meta">'+proj+esc(s.id)+(turns?' · '+turns:'')+'</span></div>';
+        var tip = proj + last + (s.outDir ? '\\n工程目录: ' + s.outDir : '');
+        html += '<div class="sess-item'+active+'" data-sid="'+esc(s.id)+'" title="'+esc(tip)+'">'
+          + '<span class="sess-title">'+esc(last.length > 26 ? last.slice(0,26) + '…' : last)+'</span>'
+          + '<span class="meta">'+proj+esc(s.id)+(turns?' · '+turns:'')+'</span>'
+          + '<button class="sess-del" data-del="'+esc(s.id)+'" title="删除会话">×</button></div>';
       });
       list.innerHTML = html;
       list.querySelectorAll('.sess-item').forEach(function(el){
         el.addEventListener('click', function(){ resumeSession(el.getAttribute('data-sid')); });
+      });
+      list.querySelectorAll('.sess-del').forEach(function(btn){
+        btn.addEventListener('click', function(e){
+          e.stopPropagation();
+          deleteSession(btn.getAttribute('data-del'));
+        });
       });
     }).catch(function(err){
       var list = document.getElementById('sessList');
@@ -659,6 +674,8 @@ function resumeSession(sid){
       renderHistory(); renderFileTree(); renderTabs(); renderCode(); loadSessions();
       termLog('已恢复会话 ' + sid + '（' + state.turns.length + ' 轮历史'
         + (state.latestResult ? '，含 ' + state.latestResult.files.length + ' 个源码快照' : '') + '）', 'ok');
+      // 续接后下一轮会写回同一工程目录，先告诉用户它在哪
+      if(d.outDir) termLog('工程目录: ' + d.outDir + '（续接迭代将写回此目录）', 'info');
     })
     .catch(function(){ termLog('会话读取失败', 'warn'); });
 }
@@ -675,14 +692,31 @@ if(document.readyState === 'loading'){
 }
 
 /* ===== 新会话 ===== */
-document.getElementById('newSessBtn').addEventListener('click', function(){
-  if(state.sending) return;
+/** 清空当前会话上下文（新建会话 / 删除当前会话后调用） */
+function resetSession(){
   state.sessionId=null; state.turns=[]; state.latestPlan=null; state.latestResult=null;
   state.selected=-1; state.openTabs=[]; state.activeTab=null;
   document.getElementById('sessLabel').textContent='新会话';
   renderFileTree(); renderTabs(); renderCode(); renderHistory(); loadSessions();
+}
+document.getElementById('newSessBtn').addEventListener('click', function(){
+  if(state.sending) return;
+  resetSession();
   termLog('已开启新会话', 'info');
 });
+
+/** 删除一个历史会话（只删记忆文件；已生成的工程目录保留） */
+function deleteSession(sid){
+  if(state.sending) return;
+  if(!confirm('删除会话「' + sid + '」？\\n只删除对话记忆，已生成的工程文件不受影响。')) return;
+  fetch('/api/session?id=' + encodeURIComponent(sid), { method: 'DELETE' })
+    .then(function(r){ return r.json().then(function(d){ if(!r.ok) throw new Error((d && d.error) || ('HTTP ' + r.status)); return d; }); })
+    .then(function(){
+      termLog('已删除会话 ' + sid, 'ok');
+      if(state.sessionId === sid) resetSession(); else loadSessions();
+    })
+    .catch(function(err){ termLog('删除会话失败: ' + err.message, 'err'); });
+}
 
 /* ===== 示例点击 ===== */
 document.addEventListener('click', function(e){
@@ -787,13 +821,22 @@ function fmtTime(v){
   return ('0' + d.getHours()).slice(-2) + ':' + ('0' + d.getMinutes()).slice(-2);
 }
 
+/** 用户点「停止」：中断浏览器侧请求；服务端检测到连接断开后取消后台生成 */
+function stopGeneration(){
+  if(state.abort){ try{ state.abort.abort(); }catch(e){ /* 已中断 */ } }
+  termLog('正在停止生成…', 'warn');
+}
+
 function send(){
-  if(state.sending) return;
+  // 生成中再点一次按钮 = 停止：中断本次请求，服务端随之取消后台生成（不再继续调模型）
+  if(state.sending){ stopGeneration(); return; }
   var req = reqInput.value.trim();
   if(!req){ reqInput.focus(); return; }
   state.sending = true;
-  sendBtn.disabled = true;
-  sendBtn.textContent = '生成中…';
+  state.abort = new AbortController();
+  sendBtn.disabled = false;
+  sendBtn.classList.add('stop');
+  sendBtn.textContent = '停止';
   termLog('收到需求: ' + req, 'info');
 
   // 先把用户气泡 + 实时进度卡挂上去，再发请求
@@ -813,6 +856,7 @@ function send(){
   fetch('/api/generate/stream', {
     method:'POST',
     headers:{'Content-Type':'application/json'},
+    signal: state.abort.signal,
     body: JSON.stringify({
       requirement: req,
       baseURL: document.getElementById('base').value.trim(),
@@ -823,6 +867,7 @@ function send(){
       contextTokens: Number(document.getElementById('contextTokens').value) || undefined,
       verify: document.getElementById('verifyChk').checked,
       skeletonOnly: document.getElementById('skeletonChk').checked,
+      openFolder: document.getElementById('openChk').checked,
       attachments: state.attachments,
       sessionId: state.sessionId,
       skills: getSelectedSkills(),
@@ -851,9 +896,18 @@ function send(){
       if(!finished){ throw new Error('连接提前结束，未收到结果'); }
     });
   }).catch(function(e){
+    var alreadyDone = !state.sending;
     state.sending = false;
     sendBtn.disabled = false;
+    sendBtn.classList.remove('stop');
     sendBtn.textContent = '生成';
+    // 用户主动停止：不是错误，不弹窗；需求文本留在输入框里，方便改完重发
+    if(e && e.name === 'AbortError'){
+      if(alreadyDone) return;  // 结果已到达后才断开，忽略
+      termLog('已手动停止生成', 'warn');
+      if(live && live.el){ liveRow('done', '已停止', 'error', '本轮未写入工程'); }
+      return;
+    }
     termLog('请求异常: ' + e.message, 'err');
     if(live && live.el){ liveRow('done', '失败：' + e.message, 'error', ''); }
     alert('请求异常：' + e.message);
@@ -862,6 +916,7 @@ function send(){
   function finalize(data){
     state.sending = false;
     sendBtn.disabled = false;
+    sendBtn.classList.remove('stop');
     sendBtn.textContent = '生成';
     state.sessionId = data.session.id;
     state.turns = data.session.turns || [];

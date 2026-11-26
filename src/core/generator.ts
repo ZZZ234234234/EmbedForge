@@ -1,4 +1,4 @@
-import type { LlmClient } from './llm.js';
+import { LlmError, type LlmClient } from './llm.js';
 import { defaultBuildSystem, getBuildFiles, getDriverFiles, PLATFORM_TEMPLATES, renderSkeleton } from './templates.js';
 import type { GeneratedFileResult, ProgressHandler, ProjectPlan } from './types.js';
 
@@ -97,22 +97,23 @@ async function generateOneFile(
   }
 }
 
-/** 简易并发限制器 */
+/** 简易并发限制器；aborted() 为真时不再领取新任务（已取消的生成不继续排队烧 token） */
 async function mapWithConcurrency<T, R>(
   items: T[],
   limit: number,
   fn: (item: T, index: number) => Promise<R>,
+  aborted?: () => boolean,
 ): Promise<R[]> {
   const results: R[] = new Array(items.length);
   let cursor = 0;
   const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
-    while (cursor < items.length) {
+    while (cursor < items.length && !aborted?.()) {
       const i = cursor++;
       results[i] = await fn(items[i], i);
     }
   });
   await Promise.all(workers);
-  return results;
+  return results.filter((r): r is R => r !== undefined);
 }
 
 /** 生成全部工程文件（骨架 + AI 文件）；skillsContext 会注入每个文件的生成提示 */
@@ -197,7 +198,10 @@ export async function generateProject(
       });
       return r;
     },
+    () => client.signal?.aborted === true,
   );
+  // 用户中途取消：不再进入评审/修复，直接以「已取消」结束本轮
+  if (client.signal?.aborted) throw new LlmError('生成已取消');
 
   // AI 成功生成了同名的可覆盖文件 → 丢弃骨架默认版，避免 files 里出现重复路径
   // （否则 review/fixer 的 find() 会改到骨架版，而落盘的是后写的 AI 版，修复被吞掉）；

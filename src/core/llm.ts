@@ -57,6 +57,12 @@ export class LlmError extends Error {
 
 /** OpenAI 兼容 Chat Completions 客户端 */
 export class LlmClient {
+  /**
+   * 外部取消信号：Web 端浏览器断开、用户点「停止」时置为 aborted，
+   * 之后所有请求立即以「生成已取消」失败，不再继续烧 token。
+   */
+  signal?: AbortSignal;
+
   constructor(private readonly cfg: LlmConfig) {}
 
   /** 模型上下文窗口（token）；未配置时为默认值，供记忆与审查按预算裁剪 */
@@ -66,11 +72,48 @@ export class LlmClient {
       : 128_000;
   }
 
+  /** 哪些失败值得重试：429 / 5xx / 网络错误 / 超时；4xx 参数错误与主动取消不重试 */
+  private isRetryable(err: LlmError): boolean {
+    if (/已取消/.test(err.message)) return false;
+    if (err.status === undefined) return true; // 网络错误 / 超时
+    return err.status === 429 || err.status >= 500;
+  }
+
   private async post(body: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const maxRetries = this.cfg.maxRetries ?? 2;
+    const baseDelay = this.cfg.retryDelayMs ?? 800;
+    let attempt = 0;
+    for (;;) {
+      try {
+        return await this.postOnce(body);
+      } catch (err) {
+        if (!(err instanceof LlmError) || !this.isRetryable(err) || attempt >= maxRetries) throw err;
+        attempt++;
+        const delay = Math.min(baseDelay * 2 ** (attempt - 1), 8000) + Math.floor(Math.random() * 200);
+        console.warn(`[llm] 请求失败（${err.message.slice(0, 80)}），${delay}ms 后第 ${attempt}/${maxRetries} 次重试`);
+        await new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(resolve, delay);
+          this.signal?.addEventListener(
+            'abort',
+            () => {
+              clearTimeout(timer);
+              reject(new LlmError('生成已取消'));
+            },
+            { once: true },
+          );
+        });
+      }
+    }
+  }
+
+  private async postOnce(body: Record<string, unknown>): Promise<Record<string, unknown>> {
     const { baseURL, apiKey, timeoutMs = 120_000 } = this.cfg;
     const url = baseURL.replace(/\/+$/, '') + '/chat/completions';
 
+    if (this.signal?.aborted) throw new LlmError('生成已取消');
     const controller = new AbortController();
+    const onAbort = () => controller.abort();
+    this.signal?.addEventListener('abort', onAbort, { once: true });
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
       const res = await fetch(url, {
@@ -89,12 +132,14 @@ export class LlmClient {
       return (await res.json()) as Record<string, unknown>;
     } catch (err) {
       if (err instanceof LlmError) throw err;
+      if (this.signal?.aborted) throw new LlmError('生成已取消');
       if (err instanceof Error && err.name === 'AbortError') {
         throw new LlmError(`LLM 请求超时（${timeoutMs}ms）`);
       }
       throw new LlmError(`LLM 请求失败: ${(err as Error).message}`);
     } finally {
       clearTimeout(timer);
+      this.signal?.removeEventListener('abort', onAbort);
     }
   }
 

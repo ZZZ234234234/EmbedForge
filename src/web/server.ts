@@ -1,4 +1,5 @@
 import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { join } from 'node:path';
 import { attachmentFromContent, openFolder, runEmbedForge, type GenerateOptions } from '../index.js';
 import { SessionStore } from '../core/context.js';
 import { loadAllSkills } from '../core/skills.js';
@@ -51,6 +52,27 @@ interface GenerateBody {
   attachments?: RawAttachment[];
   skills?: string[];
   noSkills?: boolean;
+  /** 生成完成后是否打开工程目录（默认开启；关闭后只在终端日志里给出路径） */
+  openFolder?: boolean;
+}
+
+/**
+ * Web 端每个会话一个独立工程目录，避免多个工程互相覆盖：
+ * 续接已有会话 → 复用该会话上一轮写入的目录（多轮迭代落在同一工程）；
+ * 新会话 → ./generated/<需求中的英文关键词>-<时间戳>，目录名只用 ASCII，避免 Windows 下工具链处理中文路径出错。
+ */
+function resolveWebOutDir(requirement: string, sessionId?: string): string {
+  const sid = (sessionId ?? '').trim();
+  if (sid && SessionStore.isValidId(sid)) {
+    const prev = new SessionStore().load(sid)?.outDir;
+    if (prev) return prev;
+  }
+  const slug = (requirement.match(/[a-zA-Z0-9]+/g) ?? [])
+    .slice(0, 3)
+    .join('-')
+    .toLowerCase()
+    .slice(0, 32);
+  return join('./generated', `${slug || 'project'}-${Date.now().toString(36)}`);
 }
 
 /** 解析 Web 请求体 → LLM 配置 + 生成选项（普通接口与 SSE 接口共用） */
@@ -58,6 +80,7 @@ function buildGenerateRequest(body: GenerateBody, defaults: Partial<LlmConfig>):
   requirement: string;
   llm: LlmConfig;
   opts: GenerateOptions;
+  openFolder: boolean;
 } {
   const requirement = (body.requirement ?? '').trim();
   if (!requirement) throw new Error('缺少需求描述');
@@ -75,7 +98,7 @@ function buildGenerateRequest(body: GenerateBody, defaults: Partial<LlmConfig>):
   const opts: GenerateOptions = {
     platform: body.platform || undefined,
     buildSystem: body.buildSystem || undefined,
-    outDir: './generated',
+    outDir: resolveWebOutDir(requirement, body.sessionId),
     attachments,
     sessionId: body.sessionId,
     contextTokens: body.contextTokens && body.contextTokens > 0 ? body.contextTokens : undefined,
@@ -85,7 +108,7 @@ function buildGenerateRequest(body: GenerateBody, defaults: Partial<LlmConfig>):
     skills: body.skills,
     noSkills: body.noSkills,
   };
-  return { requirement, llm, opts };
+  return { requirement, llm, opts, openFolder: body.openFolder !== false };
 }
 
 /** 把流式接口的最终结果整理成与普通接口一致的响应体 */
@@ -137,6 +160,7 @@ export function startWebServer(
               updatedAt: m.updatedAt,
               lastRequirement: m.turns.at(-1)?.requirement ?? '',
               projectName: m.turns.at(-1)?.planSummary?.split(' / ')[0] ?? '',
+              outDir: m.outDir ?? null,
             };
           })
           .filter((x): x is NonNullable<typeof x> => x !== null)
@@ -148,7 +172,7 @@ export function startWebServer(
       if (req.method === 'GET' && url.startsWith('/api/session?')) {
         const id = new URL(url, 'http://localhost').searchParams.get('id') ?? '';
         const store = new SessionStore();
-        const m = id ? store.load(id) : null;
+        const m = SessionStore.isValidId(id) ? store.load(id) : null;
         if (!m) {
           sendJson(res, 404, { error: '会话不存在' });
           return;
@@ -160,6 +184,7 @@ export function startWebServer(
           hasSnapshot: Boolean(m.codeSnapshot?.files.length),
           contextTokens: m.contextTokens,
           lastVerify: m.lastVerify ?? null,
+          outDir: m.outDir ?? null,
           // 上一轮源码快照：续接会话后左栏可直接浏览历史工程文件
           snapshotFiles: (m.codeSnapshot?.files ?? []).map((f) => ({
             path: f.path,
@@ -169,14 +194,26 @@ export function startWebServer(
         });
         return;
       }
+      // 删除会话（只删记忆文件，不动已生成的工程目录）
+      if (req.method === 'DELETE' && url.startsWith('/api/session?')) {
+        const id = new URL(url, 'http://localhost').searchParams.get('id') ?? '';
+        if (!SessionStore.isValidId(id)) {
+          sendJson(res, 400, { error: '非法会话 id' });
+          return;
+        }
+        const ok = new SessionStore().delete(id);
+        sendJson(res, ok ? 200 : 404, ok ? { ok: true, id } : { error: '会话不存在' });
+        return;
+      }
       if (req.method === 'POST' && (url === '/api/generate' || url === '/api/generate/stream')) {
         const streaming = url.endsWith('/stream');
         const raw = await readBody(req);
         let requirement: string;
         let llm: LlmConfig;
         let opts: GenerateOptions;
+        let openAfter: boolean;
         try {
-          ({ requirement, llm, opts } = buildGenerateRequest(JSON.parse(raw) as GenerateBody, defaults));
+          ({ requirement, llm, opts, openFolder: openAfter } = buildGenerateRequest(JSON.parse(raw) as GenerateBody, defaults));
         } catch (err) {
           sendJson(res, 400, { error: (err as Error).message });
           return;
@@ -185,6 +222,13 @@ export function startWebServer(
         console.log(
           `[generate${streaming ? ' stream' : ''}] baseURL=${llm.baseURL} model=${llm.model} hasKey=${Boolean(llm.apiKey)} platform=${opts.platform || 'auto'} req="${requirement.slice(0, 60)}"`,
         );
+
+        // 客户端中途断开（关页面 / 点「停止」）→ 取消后台生成：不再发起 LLM 请求，未排队的文件不再生成
+        const ac = new AbortController();
+        opts.signal = ac.signal;
+        res.on('close', () => {
+          if (!res.writableEnded) ac.abort();
+        });
 
         if (streaming) {
           // SSE 流式接口：各阶段进度实时推送，结束时推一条 done 事件携带完整结果
@@ -207,7 +251,7 @@ export function startWebServer(
           opts.onProgress = (ev: ProgressEvent) => push('progress', ev);
           try {
             const r = await runEmbedForge(requirement, llm, opts);
-            openFolder(r.outDir);
+            if (openAfter) openFolder(r.outDir);
             if (r.result.failedFiles.length) {
               for (const f of r.result.failedFiles) console.error(`[generate] FAILED ${f.path}: ${f.error ?? 'unknown'}`);
             } else {
@@ -215,7 +259,11 @@ export function startWebServer(
             }
             push('done', buildGenerateResponse(r));
           } catch (err) {
-            console.error(`[generate] ERROR ${(err as Error).message}`);
+            if (ac.signal.aborted) {
+              console.log('[generate] 客户端已断开，本轮生成已取消');
+            } else {
+              console.error(`[generate] ERROR ${(err as Error).message}`);
+            }
             push('error', { error: (err as Error).message });
           } finally {
             res.end();
@@ -231,7 +279,7 @@ export function startWebServer(
         } else {
           console.log(`[generate] OK ${r.result.aiGeneratedCount} AI files generated`);
         }
-        openFolder(r.outDir);
+        if (openAfter) openFolder(r.outDir);
         sendJson(res, 200, buildGenerateResponse(r));
         return;
       }

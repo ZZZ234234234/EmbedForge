@@ -202,8 +202,18 @@ program
 program
   .command('sessions')
   .description('列出本地保存的会话（上下文记忆）')
-  .action(() => {
+  .option('-d, --delete <id>', '删除指定会话（只删对话记忆，已生成的工程文件不动）')
+  .action((opts: { delete?: string }) => {
     const store = new SessionStore();
+    if (opts.delete) {
+      if (!store.delete(opts.delete)) {
+        console.error(`会话不存在或 id 非法：${opts.delete}`);
+        process.exitCode = 1;
+        return;
+      }
+      console.log(`已删除会话 ${opts.delete}（工程文件未改动）`);
+      return;
+    }
     const ids = store.list();
     if (!ids.length) {
       console.log('暂无本地会话。');
@@ -213,6 +223,7 @@ program
       const s = store.load(id);
       if (s) {
         console.log(`  ${id}　${s.turns.length} 轮　最近：${s.turns.at(-1)?.requirement ?? '-'}`);
+        if (s.outDir) console.log(`      工程目录：${s.outDir}`);
       }
     }
   });

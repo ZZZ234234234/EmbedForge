@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { extname, join } from 'node:path';
 import type { ContentPart } from './llm.js';
 import type {
@@ -128,7 +128,14 @@ export class SessionStore {
     mkdirSync(this.rootDir, { recursive: true });
   }
 
+  /** 会话 id 只允许小写字母数字与连字符（create() 生成的格式）；拒绝任何带路径分隔符/点号的输入，防路径穿越 */
+  static isValidId(id: string): boolean {
+    return /^[a-z0-9][a-z0-9-]{2,64}$/i.test(id);
+  }
+
   private pathFor(id: string): string {
+    // 纵深防御：即使调用方漏校验，也不让 id 拼出存储目录之外的路径
+    if (!SessionStore.isValidId(id)) throw new Error(`非法会话 id：${id}`);
     return join(this.rootDir, `${id}.json`);
   }
 
@@ -139,6 +146,7 @@ export class SessionStore {
   }
 
   load(id: string): SessionMemory | null {
+    if (!SessionStore.isValidId(id)) return null;
     const p = this.pathFor(id);
     if (!existsSync(p)) return null;
     return JSON.parse(readFileSync(p, 'utf8')) as SessionMemory;
@@ -155,6 +163,15 @@ export class SessionStore {
     return readdirSync(this.rootDir)
       .filter((f) => f.endsWith('.json'))
       .map((f) => f.replace(/\.json$/, ''));
+  }
+
+  /** 删除会话文件；不存在或 id 非法时返回 false */
+  delete(id: string): boolean {
+    if (!SessionStore.isValidId(id)) return false;
+    const p = this.pathFor(id);
+    if (!existsSync(p)) return false;
+    unlinkSync(p);
+    return true;
   }
 }
 
